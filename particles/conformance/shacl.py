@@ -140,19 +140,25 @@ def _validate(doc: dict[str, Any], shape_name: str) -> ValidationResult:
             shacl_graph=shapes_graph,
             abort_on_first=False,
             allow_infos=True,
+            # A sh:Warning result is a note, not a failure: the open-enum
+            # shapes and the open ContributorRef.role vocabulary
+            # warn on a value outside their known members.
+            allow_warnings=True,
             meta_shacl=False,
             advanced=False,
             js=False,
             debug=False,
         )
+        sh = rdflib.Namespace("http://www.w3.org/ns/shacl#")
         violations: list[str] = []
-        if not conforms:
-            for _s, _p, o in report_graph.triples(
-                (None, rdflib.URIRef("http://www.w3.org/ns/shacl#resultMessage"), None)
-            ):
-                violations.append(str(o))
+        notes: list[str] = []
+        for result, _p, message in report_graph.triples((None, sh.resultMessage, None)):
+            if report_graph.value(result, sh.resultSeverity) == sh.Warning:
+                notes.append(str(message))
+            elif not conforms:
+                violations.append(str(message))
         return ValidationResult(
-            conforms=conforms, report_text=str(report_text), violations=violations
+            conforms=conforms, report_text=str(report_text), violations=violations, notes=notes
         )
 
     except ImportError:

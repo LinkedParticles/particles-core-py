@@ -40,7 +40,7 @@ from typing import TYPE_CHECKING, Any
 from particles.config import get_config, register_reset_hook
 from particles.egress import EgressRefused
 from particles.llm.errors import describe_account_level_failure, is_account_level_failure
-from particles.llm.registry import EmptyCompletionError
+from particles.llm.registry import EmptyCompletionError, RequestFailure
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -263,6 +263,7 @@ async def _llm_call_many(
     *,
     latency_tolerant: bool = False,
     temperature: float | None = None,
+    failures_out: list[RequestFailure | None] | None = None,
 ) -> list[str | None]:
     """The :func:`_llm_call` contract for a *set* of independent prompts.
 
@@ -279,33 +280,68 @@ async def _llm_call_many(
     An open breaker short-circuits the whole set without touching the API, and
     an account-level failure raised mid-set trips the breaker once — the
     per-set analogue of not hammering a dead API once per probe.
+
+    ``failures_out``, when given, is extended with one entry per request:
+    ``None`` where text came back, else the :class:`RequestFailure` that says
+    whether a larger budget could help (``EMPTY``), so a caller retries what
+    :func:`_llm_call`'s ``empty_reply_as_text`` would retry and nothing else.
+    A set that never ran reads as ``UNAVAILABLE``.
     """
     global _tripped_until, _failure_count
     if not requests:
         return []
-    if time.monotonic() < _tripped_until:
-        return [None] * len(requests)
-    try:
-        from particles.llm import complete_many
 
-        results = await complete_many(
-            purpose,
-            requests,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            response_schema=response_schema,
-            latency_tolerant=latency_tolerant,
-        )
+    def none_ran() -> list[str | None]:
+        if failures_out is not None:
+            failures_out.extend([RequestFailure.UNAVAILABLE] * len(requests))
+        return [None] * len(requests)
+
+    if time.monotonic() < _tripped_until:
+        return none_ran()
+    reported: list[RequestFailure | None] = []
+    try:
+        if failures_out is None:
+            from particles.llm import complete_many
+
+            results = await complete_many(
+                purpose,
+                requests,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                response_schema=response_schema,
+                latency_tolerant=latency_tolerant,
+            )
+        else:
+            from particles.llm import complete_many_with_provider_model
+
+            results, _ = await complete_many_with_provider_model(
+                purpose,
+                requests,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                response_schema=response_schema,
+                latency_tolerant=latency_tolerant,
+                failures_out=reported,
+            )
     except EgressRefused as exc:
         log.debug("Batched LLM call not made: %s", exc)
-        return [None] * len(requests)
+        return none_ran()
     except Exception as exc:
         _failure_count += len(requests)
         if _is_account_level(exc):
             _trip(exc)
         else:
             log.error("Batched LLM call failed for %d request(s): %s", len(requests), exc)
-        return [None] * len(requests)
+        return none_ran()
+    if failures_out is not None:
+        # An adapter that cannot say why a request failed reports nothing: its
+        # every ``None`` reads as UNAVAILABLE, the reading that retries nothing.
+        if len(reported) == len(results):
+            failures_out.extend(reported)
+        else:
+            failures_out.extend(
+                None if r is not None else RequestFailure.UNAVAILABLE for r in results
+            )
     # The job ran. Individual dead requests still count toward the disclosure
     # counter so a read surface can report how many probes went unanswered.
     failed = sum(1 for r in results if r is None)

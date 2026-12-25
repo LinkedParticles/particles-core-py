@@ -626,3 +626,47 @@ def pair_precondition(candidate: BeliefScope, existing: BeliefScope) -> PairPrec
     if existing.keys <= candidate.keys:
         return PairPrecondition.RECONCILE
     return PairPrecondition.DECLINE
+
+
+def fold_worktree_key(key: str, worktree_infixes: Iterable[str]) -> str:
+    """The project a worktree's key belongs to: the part before its infix.
+
+    A key with no infix is its own project. An infix at the very start leaves
+    the key as it is, since nothing before it names a project.
+    """
+    for infix in worktree_infixes:
+        if infix and infix in key:
+            head = key.split(infix, 1)[0]
+            if head:
+                return head
+    return key
+
+
+def retraction_carries(
+    retracted: BeliefScope, copy: BeliefScope, *, worktree_infixes: Iterable[str] = ()
+) -> bool:
+    """Whether an explicit retraction can be read as covering a verbatim copy.
+
+    ``retracted`` is the retracted claim's ever-scope (every snapshot its
+    sources ever attested, since they have usually lapsed) and ``copy`` the
+    candidate's current scope. A retraction of a claim in view everywhere
+    covers any copy. One made in some projects covers a copy in view for
+    those projects only, and never an unattributed copy: a keyless deposit is
+    unattributed, never global, so "every project the copy is in view for"
+    holding vacuously is no coverage. An unattributed retraction covers only
+    an unattributed copy (the owner's ruling, 2026-12-07). Every other pair
+    fails closed, and the copy goes to the retired-value hold for review.
+
+    Keys compare after ``worktree_infixes`` fold each worktree key into the
+    project it belongs to, so a repository's worktrees count as the
+    repository (the owner's ruling, 2026-12-07).
+    """
+    if retracted.everywhere:
+        return True
+    if retracted.keys:
+        if not copy.keys or copy.everywhere:
+            return False
+        infixes = tuple(worktree_infixes)
+        covered = {fold_worktree_key(k, infixes) for k in retracted.keys}
+        return all(fold_worktree_key(k, infixes) in covered for k in copy.keys)
+    return copy.in_view_for_no_project

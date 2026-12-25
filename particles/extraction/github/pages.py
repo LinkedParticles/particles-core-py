@@ -15,6 +15,7 @@ import logging
 
 from particles.config import get_config
 from particles.core.schema import Snapshot
+from particles.extraction.convert import html_to_markdown, off_loop
 from particles.extraction.general import (
     CandidateParticle,
     ExtractionResult,
@@ -52,14 +53,7 @@ class GitHubPagesExtractor:
         content: bytes,
         **kwargs: object,
     ) -> ExtractionResult:
-        import html2text as _h2t
-
-        html_text = content.decode("utf-8", errors="replace")
-        h = _h2t.HTML2Text()
-        h.ignore_links = True
-        h.ignore_images = True
-        h.body_width = 0
-        text = h.handle(html_text)
+        text = await off_loop(html_to_markdown, content.decode("utf-8", errors="replace"))
         if not text.strip():
             return ExtractionResult(quality_notes=["Empty content"])
 

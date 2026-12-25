@@ -16,11 +16,13 @@ from __future__ import annotations
 import ipaddress
 import logging
 import os
+import re
 import stat
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, Literal, NamedTuple, TypeVar
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -55,7 +57,10 @@ class WriteLockConfig(BaseModel):
     # Master switch. False ⇒ today's busy_timeout-only behaviour.
     enabled: bool = True
     # How long a writer waits for the lock before raising WriteLockTimeout —
-    # sized to the 30 s busy_timeout it backs up (particles/db.py).
+    # sized to the 30 s busy_timeout it backs up (particles/db.py). A bounded
+    # writer (``session_scope(write=True)``) waits this long in all, in-process
+    # and across processes; others wait this long for other processes only.
+    # Negative means no limit.
     timeout_seconds: float = 30.0
     # Lockfile path; None ⇒ derived as ``<db_file>.writelock`` beside the store DB.
     path: str | None = None
@@ -966,6 +971,7 @@ LLM_PURPOSES: tuple[str, ...] = (
     "benchmark",
     "benchmark_answer",
     "use_judge",
+    "group_title",
 )
 
 
@@ -1025,6 +1031,10 @@ class LLMConfig(BaseModel):
     use_judge: ProviderSelection | None = Field(
         default_factory=lambda: ProviderSelection(provider="anthropic", model="claude-sonnet-5-5")
     )
+    # the written title of a group in a neighbourhood overview.
+    # Unset ⇒ ``default``. Its own purpose so a store can route titles to a
+    # small or a local model without moving any other purpose.
+    group_title: ProviderSelection | None = None
     # Named OpenAI-compatible providers. Keys are operator-chosen
     # provider names — the calibration/disclosure key is "<name>:<model>",
     # so treat a rename as a recalibration event. "anthropic" is
@@ -1194,6 +1204,35 @@ class LLMConfig(BaseModel):
         return self
 
 
+class ToldConfig(BaseModel):
+    """The told question asked of a session's claims.
+
+    A claim from a session transcript that adds nothing to a passage the
+    session was told (a loaded rule file, a belief the store showed, the
+    environment block, a harness notice) is marked ``told`` and keyed by its
+    teller once a rung is admitted. Every rung runs in shadow until the owner
+    lists its stamp in ``admitted``, so the default writes nothing
+    but the shadow record.
+    """
+
+    # Master switch for the gather and the ladder. Off, no told verdict is
+    # computed or recorded.
+    enabled: bool = True
+    # ``told-contained``'s floor: the share of the claim's content tokens
+    # (stop words out, negators kept) one told sentence must hold, beside the
+    # identifier guard. Owner ruling 0.8; another value is another
+    # rung version and another sample for the bar.
+    containment: float = Field(default=0.8, gt=0.0, le=1.0)
+    # The rung stamps the owner has admitted from their labels:
+    # ``told-exact@1``, ``told-contained@1``, ``told-environment@1``. A listed
+    # rung's ``TOLD`` marks the claim, skips the fold and links a
+    # verbatim twin; an unlisted one is recorded only.
+    admitted: list[str] = Field(default_factory=list)
+    # Told sentences gathered per transcript at most, across every teller. A
+    # session that loaded more is read up to the cap and the excess counted.
+    max_sentences: int = Field(default=20000, ge=0)
+
+
 class DuplicateSuppressionConfig(BaseModel):
     """Extract-time exact-duplicate suppression.
 
@@ -1276,10 +1315,30 @@ class RestatementConfig(BaseModel):
     lineage: bool = True
 
 
+class StillStatedConfig(BaseModel):
+    """The question asked before the cascade retires a claim.
+
+    A reading of an edited ``MUTABLE`` source can leave out a fact the
+    document still states. Each earlier claim the cascade would retire, with
+    no candidate of the pass near it, is looked for in the new text by a
+    deterministic rung: every literal string the claim names (code spans,
+    numbers, identifiers) together in one passage with most of its words.
+    """
+
+    #: The whole question; ``false`` asks nothing and records nothing.
+    enabled: bool = True
+    #: The rung stamps the owner has admitted (``still_stated@1``). A listed
+    #: rung's ``STATED`` keeps the claim; an unlisted one runs in shadow, its
+    #: verdicts recorded and counted and the claim retired as before. Only the
+    #: owner lists a stamp, once its labels meet the ``write@1`` bar.
+    admitted: list[str] = Field(default_factory=list)
+
+
 class GenerationConfig(BaseModel):
     """How a new generation of a ``MUTABLE`` source replaces the old."""
 
     restatement: RestatementConfig = Field(default_factory=RestatementConfig)
+    still_stated: StillStatedConfig = Field(default_factory=StillStatedConfig)
 
 
 class ExtractionConfig(BaseModel):
@@ -1310,6 +1369,16 @@ class ExtractionConfig(BaseModel):
     # of 3.5 answer tokens a character plus thinking, and is the output limit
     # of claude-haiku-4-5, the smallest of the Claude models routed here.
     retry_max_tokens: int = Field(default=64000, ge=0)
+    # An extraction reply that lists no claims for a text of at least this many
+    # characters is asked again once, without the reply schema. A
+    # well-formed ``[]`` otherwise reads as a source that holds nothing, and a
+    # model decoding against a JSON schema can close the array at once: measured
+    # 2026-12-23, qwen4-35b-a3b did so on 7 of 60 articles of about 1,600
+    # characters, and on none without the schema. A second empty list is
+    # accepted and noted, since a text can hold no claims, so the cost is one
+    # extra call per such text; a second ask that fails to get an answer leaves
+    # the snapshot PENDING. 0 disables it.
+    empty_reply_recheck_min_chars: int = Field(default=1000, ge=0)
     # An extraction call answered with HTTP 429 (rate limited) is sent again
     # after a wait, up to this many times, before it counts as a failed call
     # and leaves its snapshot PENDING. A 429 says nothing about the
@@ -1408,6 +1477,8 @@ class ExtractionConfig(BaseModel):
     # confirm is treated as the probe's NO. ``False`` restores the write path
     # before it: the first probe alone decides.
     verify_conflicts: bool = True
+    # mark a session's claim that adds nothing to what it was told.
+    told: ToldConfig = Field(default_factory=ToldConfig)
     # don't re-mint a claim the store already holds verbatim.
     duplicate_suppression: DuplicateSuppressionConfig = Field(
         default_factory=DuplicateSuppressionConfig
@@ -1505,9 +1576,13 @@ class ValidityBackfillConfig(BaseModel):
 
     The pass makes no model call, so it has no rate limit; ``commit_interval``
     is how often it commits, so an interrupt costs seconds of work.
+    ``consolidate`` runs the same pass in every consolidation cycle, right
+    after extraction, so a claim stored since the last run is dated by the
+    next one and a cue-rule edit regenerates overnight.
     """
 
     commit_interval: int = Field(default=200, ge=1)
+    consolidate: bool = True
 
 
 class ExtractionPolarityConfig(BaseModel):
@@ -2058,8 +2133,9 @@ class UtilityRuleConfig(BaseModel):
     Two couplings move with it. An owner lens at ``ω = 0.04`` sits on
     its owner-share ceiling at this value and at ``0.015`` alike, so a store
     that sets ``ω`` re-checks it with ``particles memory sweep-owner-lift``.
-    The ``explicit_weight`` of a useful press was sized against a
-    far smaller ``λ``: one press now buys ``0.065·ln 26 ≈ 0.21`` of lift.
+    A useful press no longer moves with it: its weight is derived
+    from ``utility.explicit_target_lift`` and this ``λ``, so one press buys the
+    target lift at any ``λ``.
 
     ``λ`` is deliberately **not** auto-fitted: no label says
     which belief *should* occupy a head slot. Re-calibrate against your own
@@ -2158,28 +2234,44 @@ class UtilityConfig(BaseModel):
     ``utility_rules`` overlay it, most-skeptical-wins. ``mining`` configures the
     pass that produces the evidence.
 
-    ``explicit_weight`` is what one operator gesture
-    (``particles memory useful <id>``, or ``POST /memory/useful`` with an
-    operator key; an agent key's press earns nothing) is worth relative to one
-    mined event. It
-    lives here rather than on :class:`UtilityRuleConfig` because it parameterises
-    *evidence production* in the local store, not the portable policy for
-    *interpreting* another store's utility evidence — so it is deliberately not
-    part of the lens ``utility_rules`` vocabulary.
+    ``explicit_target_lift`` (``L``) is the rank-lift one operator gesture
+    (``particles memory useful <id>``, or ``POST /memory/useful`` with
+    an operator key; an agent key's press earns nothing) buys a belief with no
+    other use. The press's weight is derived from it and the store's default
+    ``λ`` when ``R`` is read, ``w = e^{L/λ} − 1``, so re-tuning ``λ`` does not
+    change what a press buys. ``0.09`` was chosen on the owner's
+    store: it puts the guidelines action mining cannot credit in the middle of
+    a 60-belief head and a belief at the 0.700 cap below the five most-used
+    beliefs. ``0`` records presses without ranking them.
 
-    It must be well above 1.0 or the explicit channel cannot function: the miner
-    emits one event per (belief, session) and accumulates tens unattended, while
-    a gesture fires once and is capped at one credit per belief per interface per
-    day. At ``1.0`` a deliberate press buys ``λ·ln 2`` of rank-lift against the
-    ``λ·ln(1+R)`` a well-used belief earns for free — roughly a fifth of head
-    entry on the dogfood store — so the verb would exist and change nothing.
+    ``explicit_weight`` pins the weight instead, at ``25`` as first sized
+    against ``λ = 0.011``. Unset by default; a pinned weight does
+    not follow ``λ``, and ``particles config validate`` warns. Setting both is
+    refused.
+
+    Both live here rather than on :class:`UtilityRuleConfig` because they
+    parameterise *evidence production* in the local store, not the portable
+    policy for *interpreting* another store's utility evidence, so neither is
+    part of the lens ``utility_rules`` vocabulary.
     """
 
     enabled: bool = True
     default: UtilityRuleConfig = Field(default_factory=UtilityRuleConfig)
     mining: UtilityMiningConfig = Field(default_factory=UtilityMiningConfig)
-    explicit_weight: float = Field(default=25.0, ge=0)
+    explicit_target_lift: float = Field(default=0.09, ge=0)
+    explicit_weight: float | None = Field(default=None, ge=0)
     monitor: UtilityMonitorConfig = Field(default_factory=UtilityMonitorConfig)
+
+    @model_validator(mode="after")
+    def _one_press_form(self) -> UtilityConfig:
+        both = {"explicit_weight", "explicit_target_lift"} <= self.model_fields_set
+        if both and self.explicit_weight is not None:
+            raise ValueError(
+                "set utility.explicit_target_lift or utility.explicit_weight, not both "
+                ": the target lift is the press's rank-lift, the weight "
+                "pins what it counts as"
+            )
+        return self
 
 
 class OwnerLensConfig(BaseModel):
@@ -2239,6 +2331,16 @@ class ObserverScopeConfig(BaseModel):
     """
 
     harness_tags: list[str] = Field(default_factory=lambda: ["claude-code", "codex"])
+
+    #: Infixes that mark a project key as a worktree of another project: the
+    #: part of a key before the first one is the project it belongs to. Read
+    #: only by the scope condition of an explicit retraction's carry (
+    #: §3), where a repository's worktrees count as the repository, so a copy
+    #: re-extracted in one worktree meets a retraction made in another. The
+    #: default is the Claude Code adapter's slug for ``.claude/worktrees/``;
+    #: add your adapter's when it keys worktrees apart. Visibility and every
+    #: other reader of a scope compare keys as stored.
+    worktree_infixes: list[str] = Field(default_factory=lambda: ["--claude-worktrees-"])
 
 
 _CALIBRATION_SOURCE_VALUES = frozenset(
@@ -2345,6 +2447,13 @@ class SubjectsConfig(BaseModel):
     wikidata_rate_limit_rps: float = 2.0
     wikidata_cache_ttl_seconds: float = 86400.0
     wikidata_link_suppress_threshold: float = 0.25
+    # a Wikidata class-cache row is refetched this many days after
+    # its fetch; 0 turns expiry off (fill once). An expired row is still served.
+    wikidata_class_ttl_days: float = Field(default=90.0, ge=0)
+    # the most items one class fill (the consolidation pass or the
+    # verb without --all) fetches: missing classes, then missing class labels,
+    # then expired rows. The rest waits for the next run.
+    wikidata_class_max_items_per_run: int = Field(default=500, ge=0)
     # external-authority candidates scored below this floor are not
     # attached at resolution time — the resolver cascade falls through to a
     # bare-local Subject (Step 3 → Step 4). The floor sits strictly below the
@@ -2531,8 +2640,50 @@ _DEFAULT_GATE_DISPOSITIONS: dict[str, Literal["suppress", "qualify"]] = {
     "filename": "qualify",
     "snake_case": "qualify",
     "cli_command": "qualify",
+    # a pull request or a release is one Subject; a commit, a branch
+    # and a background-task id are none.
+    "change_ref": "qualify",
+    "release_ref": "qualify",
+    "commit_id": "suppress",
+    "branch_name": "suppress",
+    "task_id": "suppress",
 }
 _DEFAULT_RELINK_TIERS: tuple[Literal[1, 2, 3], ...] = (1, 2, 3)
+
+
+#: Branch prefixes the gate reads as a branch name; ``core.work_fold``
+#: re-exports it as its default.
+DEFAULT_BRANCH_PREFIXES: tuple[str, ...] = (
+    "claude/",
+    "codex/",
+    "feat/",
+    "feature/",
+    "fix/",
+    "hotfix/",
+    "chore/",
+    "release/",
+    "dependabot/",
+)
+
+
+class WorkIdsConfig(BaseModel):
+    """Where a bare work identifier belongs.
+
+    A pull-request or release name that names no repository (``#992``,
+    ``v1.2.3``) is placed in its namespace's repository, which only the
+    operator can name: the Engine never parses a project key. With
+    no entry for a namespace, its bare names are left as they were before.
+    """
+
+    # Namespace key (an opaque project key) -> its repository, ``Owner/repo``.
+    repositories: dict[str, str] = Field(default_factory=dict)
+    # Other repositories a ``repo#N`` may name without its owner (``Owner/repo``).
+    related_repositories: list[str] = Field(default_factory=list)
+    # Product names a namespace repository's releases are written under
+    # (``particles 1.2.3``, an image name); the repository's own name always counts.
+    products: list[str] = Field(default_factory=list)
+    # A name led by one of these is read as a branch name.
+    branch_prefixes: list[str] = Field(default_factory=lambda: list(DEFAULT_BRANCH_PREFIXES))
 
 
 class SubjectGateConfig(BaseModel):
@@ -2575,6 +2726,8 @@ class SubjectGateConfig(BaseModel):
     relink_tiers: list[Literal[1, 2, 3]] = Field(
         default_factory=lambda: list(_DEFAULT_RELINK_TIERS)
     )
+    # where a bare pull-request or release name belongs.
+    work_ids: WorkIdsConfig = Field(default_factory=WorkIdsConfig)
 
 
 class AuthorityConfig(BaseModel):
@@ -2854,6 +3007,19 @@ class LintConfig(BaseModel):
     # (recency_factor == 1.0) or whose floor exceeds 1 - threshold never fire.
     recency_decay_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
 
+    # RETRACTED_RESTATEMENT: flag an ACTIVE, truth-apt belief whose
+    # embedding is at this cosine or more from a belief the operator retracted
+    # (EXPLICIT_RETRACTION). 0.90 was chosen on the owner's store under
+    # all-MiniLM-L6-v2 (13 of 15 flags were restatements on the owner's
+    # labels); a store on another embedding model keeps it until it is
+    # measured again for that model. Advisory WARNING; never writes.
+    retracted_restatement_threshold: float = Field(default=0.90, ge=0.0, le=1.0)
+
+    # The most explicitly retracted beliefs that finder compares against, the
+    # most recently retracted first. When it binds, the report
+    # says how many were left out and the date of the oldest still compared.
+    max_retraction_anchors: int = Field(default=2000, ge=0)
+
 
 class ExporterCommonConfig(BaseModel):
     """Options that apply to every shipped exporter.
@@ -2966,6 +3132,53 @@ class GraphConfig(BaseModel):
     max_particles_per_subject: int = Field(default=50, ge=1)
     # Upper bound on the --hops neighbourhood radius for subject scope.
     max_hops: int = Field(default=2, ge=1)
+    # A subject-scope render also carries the particles that join its rendered
+    # subjects, ranks its cut by link weight and groups the subjects.
+    # False restores the render as it was before: the anchor's particles only,
+    # the cut by best confidence, no groups.
+    neighbour_links: bool = True
+    # Most particles one pair of rendered subjects shows beyond the scope's
+    # own, best effective confidence first. The exact count rides on the wire.
+    max_particles_per_link: int = Field(default=3, ge=1)
+    # How many groups an overview of a neighbourhood shows as parts of their
+    # own, largest first; the rest are counted together.
+    max_groups: int = Field(default=12, ge=1)
+    # How many members each part of an overview names.
+    group_members_listed: int = Field(default=5, ge=1)
+    # The most neighbours an overview reads the links of and groups: the ones
+    # that share the most particles with the anchor. The rest are counted as
+    # ungrouped and the render says so. It bounds what one request reads on a
+    # subject with a very large neighbourhood (security review).
+    max_overview_subjects: int = Field(default=2000, ge=1)
+    # When a group part of an overview opens as its own groups under
+    # view=auto: this many lines or more join two different groups among the
+    # part's members. A line is a pair of members that share a
+    # particle. The default was read from thirteen opened parts of one store:
+    # 30 was the most in a part a reader found clear and 33 the fewest in a
+    # part found too crowded.
+    part_groups_min_crossing_lines: int = Field(default=31, ge=1)
+    # Written titles for the groups of an overview. A title is
+    # composed by a model from the store's claims, by the consolidation cycle
+    # or `particles graph titles`, and never by a render. Both also write a
+    # title for each group inside a group that opens as its own groups.
+    # False writes none; the titles already stored are still
+    # shown.
+    group_titles: bool = True
+    # How many of the most-connected subjects the consolidation cycle writes
+    # titles for; a subject under graph.max_nodes gets none from the cycle.
+    max_titled_anchors: int = Field(default=10, ge=0)
+    # What a title is written from: this many of a group's most-linked
+    # members, this many claims about each, and this many claims that name
+    # two or more members. The first is also the key a stored title is
+    # matched on, so changing it lets stored titles lapse.
+    title_members: int = Field(default=12, ge=1)
+    title_claims_per_member: int = Field(default=2, ge=0)
+    title_joining_claims: int = Field(default=8, ge=0)
+    # What the cost estimate of a title request assumes: characters per input
+    # token (a brief of short claims and names is denser than prose; 2.5 was
+    # measured on two trials) and output tokens per request.
+    title_estimate_chars_per_token: float = Field(default=2.5, gt=0)
+    title_estimate_output_tokens: int = Field(default=450, ge=0)
     # Retrieval-set size for query scope (`export graph --query`), bounded by
     # the query pipeline's own top_k ceiling.
     query_top_k: int = Field(default=25, ge=1, le=200)
@@ -3211,6 +3424,33 @@ class RereadMergeConfig(BaseModel):
     judge_batch: int = Field(default=25, ge=1)
 
 
+class CrossSourceLinkConfig(BaseModel):
+    """Link a claim another source restates, where the judge is admitted.
+
+    A pair of ACTIVE claims from two different sources that the duplicate
+    cards would carry, past identifier rule and the merge guards,
+    is put to the judge, and a ``SAME`` verdict links it
+    ``CO_EVIDENTIAL``. Both claims stay ACTIVE. Runs after each snapshot's
+    extraction and as a consolidation pass.
+    """
+
+    # The cosine bands the judge is admitted on: none (the default; nothing
+    # is asked or linked) | high (0.97 and above) | all. A band is admitted
+    # only on the owner's labels of its own SAME verdicts (at least 100, a
+    # Wilson lower bound of 0.95), recorded.
+    admitted: Literal["none", "high", "all"] = "none"
+    # The judge stamp the admission was measured on. A prompt edit changes
+    # the stamp, and a band reads as unadmitted until it is labelled again
+    # under the new one.
+    admitted_stamp: str = "duplicate_judge@32f17ea86f832a0e"
+    # Judge questions one snapshot's extraction may ask (25 is one call).
+    # Questions past it wait for the consolidation pass.
+    max_per_snapshot: int = Field(default=25, ge=0)
+    # Judge questions one consolidation pass may ask. A capped pass says how
+    # many remain.
+    max_per_run: int = Field(default=500, ge=0)
+
+
 class LinksSuggestConfig(BaseModel):
     # cosine-similarity threshold for proposing CO_EVIDENTIAL link
     # candidates between same-Subject particles via `particles links suggest`.
@@ -3229,11 +3469,31 @@ class LinksSuggestConfig(BaseModel):
     # `--apply` targeting more than this many pairs requires an
     # explicit `--yes` so a stray invocation can't link thousands at once.
     apply_confirm_threshold: int = 10
+    # pair claims across Subjects. The finder enumerates once over
+    # every eligible claim, whatever its Subjects, and marks each pair whose
+    # sides share none. ``False`` restores the per-Subject scan: an off switch
+    # for the first builds, not a tuning knob (the floor is
+    # ``candidate_threshold``).
+    cross_subject: bool = True
+    # bounds on one request. A caller's ``threshold`` below
+    # ``min_threshold`` is refused, and the similarity scan stops once it has
+    # found ``max_pairs`` pairs, with a warning, so one request cannot
+    # materialise every pair in a store-wide scan.
+    min_threshold: float = Field(default=0.5, gt=0.0, le=1.0)
+    max_pairs: int = Field(default=250_000, ge=1)
+    # the most pairs one request sends to the LLM judge
+    # (``--llm-judge``, ``--apply``, a semantic curation build). Pairs that
+    # share a Subject go first; a pair past the budget keeps no verdict and
+    # the report says how many. 10,000 covers the owner's 7,400 same-Subject
+    # pairs in 2026-12, about 200 judge calls at ``max_cluster_size`` 50.
+    max_judged_pairs: int = Field(default=10_000, ge=0)
     # exact-duplicate auto-merge. Default OFF.
     auto_merge: AutoMergeConfig = Field(default_factory=AutoMergeConfig)
     # the judged merge of re-read duplicates. Admitted on no stratum
     # by default.
     reread: RereadMergeConfig = Field(default_factory=RereadMergeConfig)
+    # link a claim another source restates.
+    cross_source: CrossSourceLinkConfig = Field(default_factory=CrossSourceLinkConfig)
 
 
 class VocabularyConfig(BaseModel):
@@ -3363,6 +3623,28 @@ class LocalFilesConfig(BaseModel):
     """
 
     max_bytes: int = Field(default=256 * 1024 * 1024, ge=1)
+
+
+class ServedResultsConfig(BaseModel):
+    """The served-results record: what a query or an MCP read handed to a reader.
+
+    The surface that serves a query result or an opened belief records the
+    beliefs it listed, after its own cut, with the session id the harness
+    supplies. These settings are the engine's: the store's operator decides
+    what the store keeps.
+    """
+
+    # Whether served results are recorded at all. On: a period that was not
+    # recorded cannot be recovered later, and the rows change nothing that
+    # ranks or filters (owner ruling 2026-12-02).
+    enabled: bool = True
+    # Whether the reader's question is kept. ``none`` keeps only its length.
+    # ``text`` keeps the question and the request's filters in their own table,
+    # with credentials masked and the text cut at ``max_question_chars``. The
+    # mask does not remove names of people or clients.
+    questions: Literal["none", "text"] = "none"
+    # The most characters of one question kept under ``questions: text``.
+    max_question_chars: int = Field(default=2000, ge=1)
 
 
 class RuleSourcesConfig(BaseModel):
@@ -3533,6 +3815,15 @@ class McpConfig(BaseModel):
     ``query_detail``, ``query_list`` and ``query_hits`` set the ``query``
     tool's defaults: the hit shape, whether the list holds the
     answer's citations, and how many hits it lists.
+
+    ``bare_tools`` names the tools that ``tools/list`` describes by the
+    paragraphs before their ``Args:`` block alone. A client holds every listed
+    description in the model's context for the whole session, so a rarely
+    called tool costs its argument notes in every session. The notes stay one
+    call away: the ``tool_help`` tool, registered whenever a tool is listed
+    bare, returns them. Any registered tool may be named, a write tool
+    included. Empty as compiled: every tool is listed whole and ``tool_help``
+    is absent.
     """
 
     rate_limit_per_minute: int = Field(default=60, ge=0)
@@ -3550,6 +3841,9 @@ class McpConfig(BaseModel):
     # answer is composed over all ``top_k``; the cited list's ceiling and its
     # fallback. The ``summary`` and ``full`` shapes list every retrieved hit.
     query_hits: int = Field(default=10, ge=0)
+    # The tools listed by their first paragraphs alone, with the argument notes
+    # behind ``tool_help``. Empty as compiled: every tool is listed whole.
+    bare_tools: list[str] = Field(default_factory=list)
     write: McpWriteConfig = Field(default_factory=McpWriteConfig)
     recall: McpRecallConfig = Field(default_factory=McpRecallConfig)
     memory_compat: McpMemoryCompatConfig = Field(default_factory=McpMemoryCompatConfig)
@@ -3624,6 +3918,20 @@ class ClaudeCodeConfig(BaseModel):
     # timeout. On expiry the hook logs and exits 0 with no output — a memory
     # outage must cost an empty digest, never a hung session start.
     hook_deadline_seconds: float = Field(default=10.0, gt=0.0)
+    # SessionStart reads the status of the loaded MEMORY.md region's trailer
+    # ids and names each line whose belief is no longer ACTIVE.
+    # The read gets this many seconds, taken off the hook deadline before the
+    # freshness check takes its share; a slow or failed read costs only that
+    # section. 0 turns the read off.
+    loaded_status_deadline_seconds: float = Field(default=1.5, ge=0.0)
+    # At most this many lines in that section, then one line with the count
+    # of the rest.
+    loaded_retired_max_lines: int = Field(default=20, ge=0)
+    # A session start that finds its loaded region stale hands a re-render to
+    # the SessionEnd worker. One that only found added lines does
+    # so at most once per memory directory per this many minutes; one that
+    # named a retired line always does.
+    start_render_min_interval_minutes: float = Field(default=30.0, ge=0.0)
     # What a session's digest and MEMORY.md region see. ``project``
     # (the default since) reads through the session's project
     # observer: global beliefs plus those observed in this project. ``store``
@@ -3775,6 +4083,41 @@ class CurationLeverageWeights(BaseModel):
     projection_blocking: float = Field(default=1.0, ge=0.0)
 
 
+class CurationStakesExposureConfig(BaseModel):
+    """Exposure as reliance in curation stakes.
+
+    A belief that session starts showed, or that queries and MCP reads served,
+    in at least ``min_exposures`` distinct sessions inside
+    ``curation.reach.window_days`` counts as relied on:
+    ``ln(1+n) / ln(1+exposure_norm_cap)``, capped at 1, beside use and
+    dependents. Read at the build only; it reaches no read path.
+    """
+
+    # false restores the stakes exactly.
+    enabled: bool = True
+    # Below this many distinct sessions a belief's exposure adds nothing.
+    min_exposures: int = Field(default=3, ge=1)
+    # Distinct sessions at which exposure saturates; matches use_norm_cap.
+    exposure_norm_cap: int = Field(default=20, ge=1)
+
+
+class CurationUnexaminedConfig(BaseModel):
+    """The ``unexamined_reliance`` card.
+
+    One card per source names the ACTIVE beliefs that at least ``raise_at``
+    distinct sessions were shown or served inside ``curation.reach.window_days``,
+    that no session used and that nobody has examined. ``retire_page`` is the
+    most members one ``retire`` press retracts.
+    """
+
+    # false raises no card of the kind.
+    enabled: bool = True
+    # Distinct sessions a belief must reach before it raises a card.
+    raise_at: int = Field(default=10, ge=1)
+    # The most members one retire press covers.
+    retire_page: int = Field(default=25, ge=1)
+
+
 class CurationStakesConfig(BaseModel):
     """Stakes weighting of the curation leverage score.
 
@@ -3796,6 +4139,10 @@ class CurationStakesConfig(BaseModel):
     floor: float = Field(default=0.05, gt=0.0, le=1.0)
     # Reinforcement score at which use saturates: ln(1+R) / ln(1+cap).
     use_norm_cap: int = Field(default=20, ge=1)
+    # exposure as a third reliance signal beside use and dependents.
+    exposure: CurationStakesExposureConfig = Field(
+        default_factory=lambda: CurationStakesExposureConfig()
+    )
 
 
 class SubjectSuggestionsConfig(BaseModel):
@@ -3829,9 +4176,16 @@ class CurationEpisodeConfig(BaseModel):
     distinct stamps a card's members were read under; until a curation
     build withholds cards (stage 2), it decides only which shadow counts are
     reported as admitted.
+
+    ``subject_admitted`` names the rung stamps whose ``SESSION_BOUND`` leaves
+    a subjectless claim out of the ``no_subject`` and ``subjectless_source``
+    cards, as ``<writer>@<digest>~<provider>:<model>`` for a
+    model reading. The owner lists a stamp after its labels clear
+    ``withhold@1``; nothing else admits one. Empty, no claim is left out.
     """
 
     admitted: list[str] = Field(default_factory=list)
+    subject_admitted: list[str] = Field(default_factory=list)
     rate_limit_per_minute: int = Field(default=60, ge=0)
     batch_limit: int = Field(default=500, ge=0)
     commit_interval: int = Field(default=25, ge=1)
@@ -3854,6 +4208,24 @@ class CurationIdentifierCrossConfig(BaseModel):
     # Off: the next curation build carries every candidate pair again, and the
     # withheld count reads "identifier_cross@1 off".
     enabled: bool = True
+
+
+class CurationReachConfig(BaseModel):
+    """Which open cards the queue offers.
+
+    With ``enabled``, the queue offers a card only when a session has reached
+    one of its beliefs: a session start or a served result named it, or it
+    carries a utility event, inside ``window_days``, or an ACTIVE belief is
+    derived from it. Every other open card is dormant: kept, counted, listed by
+    ``particles curate --dormant``, and offered again once a session reaches
+    it. Nothing is stored or closed. A store with no exposure row and no
+    utility event inside the window offers every card.
+    """
+
+    # Off: the queue offers every open card, as before the rule existed.
+    enabled: bool = False
+    # How far back a showing, a served result or a use still counts.
+    window_days: int = Field(default=90, ge=1)
 
 
 class CurationConfig(BaseModel):
@@ -3931,6 +4303,10 @@ class CurationConfig(BaseModel):
     session_source_types: list[str] = Field(default_factory=lambda: ["CONVERSATION"])
     # the stored episode reading and its admission.
     episode: CurationEpisodeConfig = Field(default_factory=lambda: CurationEpisodeConfig())
+    # offer only the cards a session has reached; off as compiled.
+    reach: CurationReachConfig = Field(default_factory=lambda: CurationReachConfig())
+    # a card for beliefs sessions keep being shown and nobody examined.
+    unexamined: CurationUnexaminedConfig = Field(default_factory=lambda: CurationUnexaminedConfig())
 
 
 class ReindexConfig(BaseModel):
@@ -4001,6 +4377,26 @@ class AuditConfig(BaseModel):
     # side fills goes to the other. An ordering, never a filter; a store that
     # was never rescoped, and uncapped `particles lint`, are not reordered.
     cross_scope_probe_share: float = Field(default=0.2, ge=0.0, le=1.0)
+    # under the probe cap, the share spent on pairs with a reached
+    # side (a claim a session start named, a read served or a utility event
+    # credits, inside ``curation.reach.window_days``), after the cross-scope
+    # reservation, highest similarity first. A pair of two reached claims is a
+    # candidate even when neither is new. Independent of
+    # ``curation.reach.enabled``: that switch decides what the queue offers,
+    # this one which claims are checked. Inert on a store with no exposure
+    # record; 0 restores the order before.
+    reached_probe_share: float = Field(default=0.5, ge=0.0, le=1.0)
+    # put each pair the census probe flagged and the second reading
+    # rejected (tonight's, then the ledger's backlog) to the update question.
+    # A change or a fixed slot given two values, in view together, is
+    # disclosed through a census record (``conflict:origin: census_update``)
+    # after every confirmed contradiction; nothing is retired on this route.
+    # false: the census behaves as before.
+    census_changes_to_update: bool = True
+    # update questions per census at most, tonight's rejections
+    # newest first, then the backlog. Each is one batched first rung and, on a
+    # change, one confirming reading on ``llm.verification``.
+    max_census_change_readings: int = Field(default=25, ge=0)
     # read each pair the probe flagged a second time, on
     # ``llm.verification``, with each claim's source passage, note name and
     # note date, and count only the confirmed pairs in the headline. The report
@@ -4009,7 +4405,9 @@ class AuditConfig(BaseModel):
     # each time, among them the one known real contradiction and no false
     # positive. false counts every flag, the pre-0275 behaviour. The nightly
     # census and every semantic card collection (curate --semantic, GET
-    # /curation) read this too; `particles lint` never verifies.
+    # /curation) read this too, and so does `particles lint --semantic`, which
+    # shows a flag the second reading does not confirm as a
+    # CONTRADICTION_UNCONFIRMED warning instead of dropping it.
     verify_contradictions: bool = True
     # Cap on second readings per run, spent in probe order (cross-source and
     # most similar first). A flag past the cap is disclosed as unverified and
@@ -4114,6 +4512,43 @@ class AuditConfig(BaseModel):
     estimate_verify_output_tokens: int = Field(default=1024, ge=0)
     # Wall time per second reading: the measured runs read 22 flags in ~41 s.
     estimate_seconds_per_verification: float = Field(default=2.0, ge=0.0)
+    # Subject-resolution calls: the Wikidata judge the pipeline asks
+    # about an ambiguous name while it resolves the subjects of new claims,
+    # when ``subjects.wikidata_candidate_selection`` is ``llm_judge``, on
+    # ``llm.subject_resolution``. One call per ambiguous name, not per subject
+    # (an unambiguous name, a name the store already holds, and a verdict the
+    # probe-verdict ledger remembers cost none), so the count follows the names
+    # the claims bring, and is modelled per 1,000 extraction output tokens. The
+    # expected range runs from none (low) to this rate times the high end's
+    # extraction output (high and ceiling), counted over the reply each call
+    # keeps and only for sources outside
+    # ``subjects.skip_live_authorities_source_types``, which never ask Wikidata.
+    # Measured rates, calls per 1,000 output tokens on claude-sonnet-5-5
+    # unless noted:
+    #
+    # * 2026-12-14, one 130,316-character web page into an empty store: 172
+    #   calls over 8 extraction calls and 89k output tokens, 1.93 (284
+    #   subjects created). The highest measured, and one run.
+    # * 2026-10-13, the default-model gate's extraction runs on
+    #   prose-article-seed-001 (18 extraction calls): 42 calls over
+    #   74,494 output tokens, 0.56; on claude-sonnet-4-6, 42 over 111,662, 0.38.
+    # * 2026-10-13, the trip-vs-move runs (5 runs of 2 to 5 calls): about 0.8.
+    #
+    # The default takes the highest, rounded up, so the estimate leans high on
+    # documents like the ones measured before. A dense page naming many
+    # people, places and organisations may still exceed it; raise it if a
+    # run's usage line shows more ``subject resolution`` calls.
+    estimate_resolution_calls_per_1k_output_tokens: float = Field(default=2.0, ge=0.0)
+    # One resolution call: the instruction, the claim and up to seven
+    # candidates in, a one-line JSON reply out. Measured per call on
+    # claude-sonnet-5-5: 855 in / 41 out (2026-12-14, 172 calls), 823 / 62
+    # (2026-10-13 item 2, 42 calls), 827 to 874 / 14 to 56 (the 2026-10-13
+    # judge passes and trip-vs-move runs). Both figures lean high of the
+    # largest; the call's own budget (``subjects.wikidata_judge_max_tokens``)
+    # leaves a thinking model room, and thinking is billed as output. Timed at
+    # ``estimate_seconds_per_probe`` each, a reply of the same length.
+    estimate_resolution_input_tokens: int = Field(default=900, ge=0)
+    estimate_resolution_output_tokens: int = Field(default=80, ge=0)
 
     # Multiplies the per-character output rate above for a source type that
     # states fewer (or more) claims per character than the documents it was
@@ -4280,6 +4715,35 @@ class ReanchorConfig(BaseModel):
     max_restatements_per_run: int = Field(default=20, ge=0)
 
 
+class StitchConfig(BaseModel):
+    """The ``stitch`` pass: how the subject graph holds together.
+
+    The pass measures, every night and store-wide, which subjects the main body
+    of the subject graph reaches through one claim or not at all, and records
+    each subject's first placement. Its candidate half asks the cheap rungs of
+    two questions (are two subjects one entity; does a belief name a subject it
+    does not link) about every stranded region, and records their verdicts in
+    the probe ledger. A region gets a curation card only when an admitted rung
+    says ``YES``.
+    """
+
+    # Run the pass. Off, the cycle skips both halves and says so, and the run
+    # record carries no ``graph`` key.
+    enabled: bool = True
+    # New stitch cards built per run, largest regions first. A region carded on
+    # an earlier run keeps its card while a candidate stands.
+    max_cards: int = Field(default=50, ge=0)
+    # Model-rung calls per run, both judges together; 0 keeps the model rungs
+    # off. A call asks up to judge_batch questions.
+    max_judge_calls: int = Field(default=0, ge=0)
+    # Questions per judge call.
+    judge_batch: int = Field(default=20, ge=1)
+    # The model-rung stamps the owner admitted ("identity_judge@<hash>",
+    # "mention_judge@<hash>"). A judge whose stamp is not listed has its
+    # verdicts recorded and counted, and builds no card.
+    judge_admitted: list[str] = Field(default_factory=list)
+
+
 class ReleaseConfig(BaseModel):
     """Releasing a claim held behind a claim an autonomous pass retired.
 
@@ -4356,6 +4820,15 @@ class ConsolidationConfig(BaseModel):
     # Remove local when it points to an authenticated gateway.
     keyless_extraction_providers: list[str] = Field(default_factory=lambda: ["local"])
     min_interval_hours: int = 20
+    # the set time of day, "HH:MM" on a 24-hour clock in ``time_zone``.
+    # Set, ``--if-due`` runs once the set time has passed and no run started in
+    # the twelve hours before it, so a host asleep at the set time catches up on
+    # waking and returns to the set time the next night; ``min_interval_hours``
+    # then has no effect. Unset keeps the interval rule above.
+    run_at: str | None = None
+    # The IANA zone ``run_at`` is read in (``America/Los_Angeles``). UTC is the
+    # one zone an engine in a container knows without being told.
+    time_zone: str = "UTC"
     # Pass 1 (extract catch-up) on/off. Extraction is LLM-priced; off leaves the
     # PENDING backlog to interactive verbs.
     extract_pending: bool = True
@@ -4397,6 +4870,20 @@ class ConsolidationConfig(BaseModel):
     # is a store's whole history of changed facts, and because its pre-filter
     # (update_order) means every probe is spent on a pair rung 2.5 can act on.
     max_update_probes: int = Field(default=100, ge=0)
+    # a qualifying pair at or above this content cosine is a
+    # near-identical restatement and is probed after every other pair. On the
+    # owner's store the band confirmed 1 update in 1,815 asks.
+    update_probe_restatement_ceiling: float = Field(default=0.95, ge=0.0, le=1.0)
+    # when above 0, a pair whose two observations sit closer than
+    # this many hours is probed after the dated-apart pairs and before the
+    # restatements. Off by default: a probed remainder could not tell same-day
+    # pairs from the rest.
+    update_probe_min_gap_hours: float = Field(default=0.0, ge=0.0)
+    # the update sweep is reported as starved by attribution once
+    # its starved runs cover this many UTC days in a row (a run on a day that
+    # qualified a pair breaks it; a run that skipped the pass is neutral). The
+    # warning reports and never changes what the sweep does.
+    update_starved_days: int = Field(default=3, ge=1)
     # per-run cap on the paraphrases pass's first readings of the
     # update probe (a CHANGES adds a second reading). When the cap is reached
     # the pass's cursor stops at the last retirement fully examined. One
@@ -4427,6 +4914,8 @@ class ConsolidationConfig(BaseModel):
     reanchor: ReanchorConfig = Field(default_factory=ReanchorConfig)
     # The held-claim release pass, between re-anchor and the census.
     release: ReleaseConfig = Field(default_factory=ReleaseConfig)
+    # The subject-graph pass, between the disclosure and curation.
+    stitch: StitchConfig = Field(default_factory=StitchConfig)
     # The run-level batch-wait budget.
     batch_wait: ConsolidationBatchWaitConfig = Field(default_factory=ConsolidationBatchWaitConfig)
     # The run's dollar budget, in US$ at list price over the token
@@ -4456,9 +4945,40 @@ class ConsolidationConfig(BaseModel):
     # newest pending snapshot first, each entry's snapshots oldest first, ahead
     # of the other sources. False restores the order exactly.
     transcripts_newest_first: bool = True
+    # pending snapshots of a read MUTABLE entry (an edited,
+    # already-read note) are read after the priority class and before the
+    # transcripts, because the store states what such a source no longer says.
+    # False returns them to the rest of the queue, the order.
+    stale_first: bool = True
+    # while never-read entries wait, the transcript class may not
+    # take this share of pass 1's slots and budget, nor the last round the pass
+    # can start. 0 turns the floor off (strict class order).
+    backlog_share: float = Field(default=0.1, ge=0.0, le=0.5)
     # The census cadence: pass 3 runs weekly by default, and the
     # nights between serve its stored cards.
     census: ConsolidationCensusConfig = Field(default_factory=ConsolidationCensusConfig)
+
+    @field_validator("run_at")
+    @classmethod
+    def _valid_run_at(cls, value: str | None) -> str | None:
+        if value is not None and RUN_AT_FORM.match(value) is None:
+            raise ValueError(f"must be HH:MM on a 24-hour clock, got {value!r}")
+        return value
+
+    @field_validator("time_zone")
+    @classmethod
+    def _known_time_zone(cls, value: str) -> str:
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise ValueError(f"unknown IANA time zone {value!r}") from None
+        return value
+
+
+#: The ``consolidation.run_at`` form. The one definition:
+#: ``core.consolidation_cadence.parse_run_at`` reads it from here, so a config
+#: that loads always parses.
+RUN_AT_FORM = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 
 
 class DaemonConfig(BaseModel):
@@ -4497,6 +5017,12 @@ class DaemonConfig(BaseModel):
     # FSEvents dependency — rejection of filesystem-event watchers
     # stands untouched).
     web_clipper_poll_minutes: int = Field(default=5, ge=1)
+    # Store-metrics period: how often the daemon reads the quality
+    # report and sets the store's gauges (particle counts by status, snapshot
+    # states, curation cards by kind and reach). A read, never a write. The
+    # task runs only while ``observability.enabled`` is true, since the gauges
+    # go nowhere otherwise; 0 turns it off.
+    store_metrics_minutes: int = Field(default=15, ge=0)
 
 
 class MemoryBenchmarkConfig(BaseModel):
@@ -4715,8 +5241,11 @@ class RotBenchmarkConfig(BaseModel):
     )
     # Cost-projection assumptions for the `live` arm (the estimate discloses
     # them). A rot session is a short templated chat, far smaller than a
-    # LongMemEval haystack session, so it gets its own output assumption.
-    estimate_output_tokens_per_extraction_call: int = Field(default=1500, ge=0)
+    # LongMemEval haystack session, so it gets its own output assumption: the
+    # mean of five metered seed-42 live runs on claude-sonnet-5-5 (2026-11-08,
+    # 391 output tokens a call). Prompt-cache reads are not modelled,
+    # which the estimate says.
+    estimate_output_tokens_per_extraction_call: int = Field(default=390, ge=0)
     # The per-call prompt overhead is ``extraction.estimate_prompt_overhead_tokens``,
     # shared with the audit estimate (the old key here is migrated there).
     # Contradiction probes per world, and their size. Bounded above by the
@@ -5141,6 +5670,7 @@ class ParticlesConfig(BaseModel):
     host: HostConfig = Field(default_factory=HostConfig)
     local_files: LocalFilesConfig = Field(default_factory=LocalFilesConfig)
     rule_sources: RuleSourcesConfig = Field(default_factory=RuleSourcesConfig)
+    served_results: ServedResultsConfig = Field(default_factory=ServedResultsConfig)
 
     def reconciliation_mode_for(self, store: str | None) -> str:
         """Effective §6.6 reconciliation mode for a store handle.
@@ -5226,6 +5756,7 @@ CLIENT_SECTIONS: frozenset[str] = frozenset(
         "content_age_decay",
         "contestedness",
         "embeddings",
+        "engine",
         "extraction",
         "extraction_modality",
         "extraction_polarity",
@@ -5841,7 +6372,8 @@ def expand_sqlite_home(url: str) -> str:
     path = sqlite_file_path(url)
     if path is None or not path.startswith("~"):
         return url
-    return f"{url.split(':///', 1)[0]}:///{os.path.expanduser(path)}"
+    scheme, rest = url.split(":///", 1)
+    return f"{scheme}:///{os.path.expanduser(path)}{rest[len(path) :]}"
 
 
 def sqlite_file_path(url: str) -> str | None:
@@ -5849,13 +6381,16 @@ def sqlite_file_path(url: str) -> str | None:
 
     ``sqlite+aiosqlite:///./particles.db`` → ``./particles.db``; an in-memory URL
     (``:memory:`` or a path-less ``sqlite://``) and any non-SQLite URL → ``None``.
+    A query (``?timeout=30``) is the driver's, never part of the file's name, so
+    it is left out: the path names the file SQLite opens, and a line that prints
+    it prints no credential the query carries (security review 2026-12-24-1, RE22).
 
     Client-layer (pure string parsing, no store access) so the config resolver
     below and the Engine's write-lock derivation share one rule instead of two.
     """
     if not url.startswith("sqlite") or ":///" not in url:
         return None
-    path = url.split(":///", 1)[1]
+    path = url.split(":///", 1)[1].split("?", 1)[0]
     if not path or path == ":memory:":
         return None
     return path

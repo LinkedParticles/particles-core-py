@@ -42,7 +42,7 @@ from particles.extraction.general import (
     paragraph_spans,
 )
 from particles.extraction.incremental import ChunkUnit, extract_with_carry_forward
-from particles.http import get_capped
+from particles.http import get_capped, require_same_host
 
 log = logging.getLogger(__name__)
 
@@ -125,6 +125,7 @@ async def _fetch_item(client: Any, item_id: int) -> dict[str, Any] | None:
     extractor tolerates ``[deleted]`` / ``[removed]`` bodies.
     """
     resp = await get_capped(client, _api_url(item_id))
+    require_same_host(resp, _api_url(item_id))
     resp.raise_for_status()
     try:
         data = resp.json()

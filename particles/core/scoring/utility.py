@@ -26,9 +26,11 @@ given to decay:
   recency-weighted, **channel-weighted** count. Recent, repeated use scores
   high; use that stops fades with ``half_life_uses_days`` — the "deprioritizes
   when it stops being reinforced" mechanic. Two channels feed it: the
-  transcript miner (``w = 1``) and the explicit operator gesture
-  (``w = utility.explicit_weight``), which carries more because it
-  fires once where the miner fires per session.
+  transcript miner (``w = 1``) and the explicit operator gesture,
+  which carries more because it fires once where the miner fires
+  per session. The gesture's weight is derived from the lift one press should
+  buy (:func:`explicit_press_weight`), so re-tuning ``λ`` does not
+  change what a press buys.
 - :func:`utility_rank_bonus` — from the *utility policy* (per-observer,
   portable: the lens ``utility_rules`` ``rank_lift``, §6.4), an
   **additive** term on the projection *ordering* score. **Promotion-only** by
@@ -64,8 +66,9 @@ from __future__ import annotations
 import heapq
 import math
 import re
+from bisect import bisect_left
 from collections import Counter
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -156,6 +159,38 @@ def utility_rank_bonus(reinforcement: float, lambda_: float) -> float:
     return lambda_ * math.log1p(reinforcement)
 
 
+#: The largest exponent :func:`explicit_press_weight` takes, so the derivation
+#: never overflows a float. It binds only below ``λ = L / 700``, where a press
+#: then buys ``700·λ`` instead of ``L``.
+PRESS_EXPONENT_CAP = 700.0
+
+#: The weight one press carries at a candidate ``λ``, for a sweep that holds the
+#: press's lift and moves its weight.
+PressWeight = Callable[[float], float]
+
+
+def explicit_press_weight(target_lift: float, rank_lift: float) -> float:
+    """The weight one explicit press carries so that it buys ``target_lift``.
+
+    ``w = e^{L/λ} − 1``, so ``λ·ln(1 + w) = L``: a fresh press on a belief with
+    no other use lifts its rank score by exactly ``target_lift`` at the store's
+    default ``λ``, whatever that ``λ`` is. A press on a belief that already has
+    use ``R`` adds ``λ·ln(1 + R + w) − λ·ln(1 + R)``, less than ``L``.
+
+    Returns ``0.0`` when either argument is non-positive: with the lift off the
+    press is an audited event that moves nothing, and ``L = 0`` records presses
+    without ranking them. The exponent is clipped at :data:`PRESS_EXPONENT_CAP`.
+
+    Args:
+        target_lift: ``utility.explicit_target_lift`` (``L``).
+        rank_lift: The store's default ``λ`` (``utility.default.rank_lift``),
+            never a lens-resolved one.
+    """
+    if target_lift <= 0.0 or rank_lift <= 0.0:
+        return 0.0
+    return math.expm1(min(target_lift / rank_lift, PRESS_EXPONENT_CAP))
+
+
 # ---------------------------------------------------------------------------
 # Calibration sweep
 # ---------------------------------------------------------------------------
@@ -224,6 +259,11 @@ class SweepRow:
             unused by the ``λ`` sweep and consumed by
             :func:`particles.core.scoring.relevance.sweep_owner_rank_lift`,
             which sweeps ``ω`` over these same rows.
+        explicit: The belief's decayed count of explicit presses,
+            unweighted: ``Σ 0.5^(age/half_life)`` over its explicit events. Its
+            weighted share is already in ``reinforcement``.
+        explicit_weight: The press weight ``reinforcement`` was computed with,
+            so a sweep can re-weight the explicit share at another ``λ``.
     """
 
     particle_id: str
@@ -231,6 +271,31 @@ class SweepRow:
     reinforcement: float
     content_key: str
     owner_relevant: bool = False
+    explicit: float = 0.0
+    explicit_weight: float = 0.0
+
+    def reinforcement_with(self, weight: float) -> float:
+        """``R`` with this belief's explicit presses re-weighted to ``weight``."""
+        if self.explicit <= 0.0:
+            return self.reinforcement
+        return max(self.reinforcement + self.explicit * (weight - self.explicit_weight), 0.0)
+
+    def moves(self) -> bool:
+        """Whether this belief's lift can change with ``λ``: it has any use or press."""
+        return self.reinforcement > 0.0 or self.explicit > 0.0
+
+
+def _units_at(
+    rows: Sequence[SweepRow], lam: float, press_weight: PressWeight | None
+) -> dict[str, float]:
+    """``ln(1 + R)`` per moving row at ``lam``, re-weighting presses when the lift is held."""
+    weight = press_weight(lam) if press_weight is not None else None
+    return {
+        r.particle_id: math.log1p(
+            r.reinforcement_with(weight) if weight is not None else max(r.reinforcement, 0.0)
+        )
+        for r in rows
+    }
 
 
 @dataclass(frozen=True)
@@ -354,6 +419,7 @@ def sweep_rank_lift(
     target_ids: Sequence[str] = (),
     distinct_ratio: float = 0.95,
     configured_rank_lift: float | None = None,
+    press_weight: PressWeight | None = None,
 ) -> RankLiftSweep:
     """Rank the store at every ``λ`` on the grid and reduce to per-surface bands.
 
@@ -378,6 +444,9 @@ def sweep_rank_lift(
             pair sits inside the top-120 at ``λ = 0``.
         configured_rank_lift: The store's configured ``λ``, carried through for
             the in/out-of-band flag.
+        press_weight: The weight one press carries at a candidate ``λ``, when
+            the store holds presses at a target lift. ``None``
+            keeps every belief's ``R`` as loaded (a pinned weight).
 
     Returns:
         A :class:`RankLiftSweep`. With no rows, every band is empty.
@@ -393,10 +462,16 @@ def sweep_rank_lift(
         )
 
     wanted = tuple(dict.fromkeys(target_ids))
-    bonus_unit = {r.particle_id: math.log1p(max(r.reinforcement, 0.0)) for r in rows}
+    fixed_unit = _units_at(rows, 0.0, None)
+    pressed = [r for r in rows if r.explicit > 0.0]
     points: list[SweepPoint] = []
 
     for lam in grid:
+        bonus_unit = (
+            {**fixed_unit, **_units_at(pressed, lam, press_weight)}
+            if press_weight is not None and pressed
+            else fixed_unit
+        )
         ordered = sorted(
             rows,
             key=lambda r: (
@@ -476,17 +551,23 @@ class LiftRanker:
     the moving set (finding 8).
     """
 
-    def __init__(self, rows: Sequence[SweepRow]) -> None:
+    def __init__(self, rows: Sequence[SweepRow], press_weight: PressWeight | None = None) -> None:
         self._fixed = sorted(
-            (r for r in rows if r.reinforcement <= 0.0),
+            (r for r in rows if not r.moves()),
             key=lambda r: (-r.effective_confidence, r.particle_id),
         )
-        self._moving = [r for r in rows if r.reinforcement > 0.0]
-        self._unit = {r.particle_id: math.log1p(r.reinforcement) for r in self._moving}
+        self._moving = [r for r in rows if r.moves()]
+        self._unit = _units_at(self._moving, 0.0, None)
+        # A pressed belief's R depends on λ when the press's lift is held.
+        self._press_weight = press_weight
+        self._pressed = [r for r in self._moving if r.explicit > 0.0]
 
     def _scored(self, lam: float) -> list[tuple[float, str, SweepRow]]:
+        unit = self._unit
+        if self._press_weight is not None and self._pressed:
+            unit = {**unit, **_units_at(self._pressed, lam, self._press_weight)}
         moving = [
-            (-(r.effective_confidence + lam * self._unit[r.particle_id]), r.particle_id, r)
+            (-(r.effective_confidence + lam * unit[r.particle_id]), r.particle_id, r)
             for r in self._moving
         ]
         moving.sort(key=lambda t: (t[0], t[1]))
@@ -501,6 +582,85 @@ class LiftRanker:
             if limit is not None and len(out) >= limit:
                 break
         return out
+
+
+#: The id a hypothetical probe ranks under. It sorts after every real id, so a
+#: probe loses every tie and its rank is never flattered.
+PROBE_ID = "\U0010ffff"
+
+
+class PressSimulator:
+    """Where one fresh press would put a belief, at any ``λ``.
+
+    Pure and read-only: nothing is written, and a press is simulated by adding
+    its weight to the belief's ``R`` (a fresh press has not decayed). Ranks use
+    the digest's ``(-score, id)`` order. With ``owner_lift`` (``ω``) the owner
+    view is ranked, a viewer belief carrying ``ω`` on top.
+
+    Beliefs with no use and no press keep one score at every ``λ``, so they are
+    sorted once and counted by bisection; only the moving set is scored per
+    ``λ``, as :class:`LiftRanker` does. Each press is simulated alone: the other
+    beliefs stay at their loaded ``R``.
+    """
+
+    def __init__(
+        self,
+        rows: Sequence[SweepRow],
+        *,
+        owner_lift: float = 0.0,
+        press_weight: PressWeight | None = None,
+    ) -> None:
+        self._owner_lift = owner_lift
+        self._press_weight = press_weight
+        self._rows = {r.particle_id: r for r in rows}
+        self._fixed_key = {
+            r.particle_id: (-self._base(r), r.particle_id) for r in rows if not r.moves()
+        }
+        self._fixed_keys = sorted(self._fixed_key.values())
+        self._moving = [r for r in rows if r.moves()]
+
+    def _base(self, row: SweepRow) -> float:
+        return row.effective_confidence + (self._owner_lift if row.owner_relevant else 0.0)
+
+    def _reinforcement(self, row: SweepRow, lam: float) -> float:
+        if self._press_weight is None:
+            return max(row.reinforcement, 0.0)
+        return row.reinforcement_with(self._press_weight(lam))
+
+    def _rank(self, key: tuple[float, str], lam: float, exclude: str | None = None) -> int:
+        ahead = bisect_left(self._fixed_keys, key)
+        own = self._fixed_key.get(exclude) if exclude is not None else None
+        if own is not None and own < key:
+            ahead -= 1
+        for r in self._moving:
+            if r.particle_id == exclude:
+                continue
+            score = self._base(r) + lam * math.log1p(self._reinforcement(r, lam))
+            if (-score, r.particle_id) < key:
+                ahead += 1
+        return ahead + 1
+
+    def rank_after_press(self, particle_id: str, lam: float, weight: float) -> int:
+        """The 1-based rank ``particle_id`` takes after one press of ``weight``; 0 if absent."""
+        row = self._rows.get(particle_id)
+        if row is None:
+            return 0
+        pressed = self._reinforcement(row, lam) + max(weight, 0.0)
+        score = self._base(row) + lam * math.log1p(pressed)
+        return self._rank((-score, particle_id), lam, exclude=particle_id)
+
+    def probe_rank(
+        self,
+        effective_confidence: float,
+        lam: float,
+        weight: float,
+        *,
+        owner_relevant: bool = False,
+    ) -> int:
+        """The rank one press would give a belief with no use at ``effective_confidence``."""
+        base = effective_confidence + (self._owner_lift if owner_relevant else 0.0)
+        score = base + lam * math.log1p(max(weight, 0.0))
+        return self._rank((-score, PROBE_ID), lam)
 
 
 @dataclass(frozen=True)
@@ -547,6 +707,7 @@ def evaluate_rank_lift_monitor(
     head_sizes: Sequence[int],
     configured_rank_lift: float,
     thresholds: MonitorThresholds,
+    press_weight: PressWeight | None = None,
 ) -> tuple[MonitorHead, ...]:
     """Judge the configured ``λ`` for one view at each head size (§3).
 
@@ -555,7 +716,8 @@ def evaluate_rank_lift_monitor(
     serves every view). Every grid point is evaluated and each criterion is
     reduced to a band the way :func:`sweep_rank_lift` reduces its own, with
     contiguity reported rather than assumed. The verdict reads the configured
-    value itself, not the nearest grid point.
+    value itself, not the nearest grid point. ``press_weight`` holds presses at
+    their target lift across the grid.
     """
     sizes = tuple(dict.fromkeys(int(n) for n in head_sizes if n > 0))
     present = {r.particle_id for r in rows}
@@ -567,7 +729,7 @@ def evaluate_rank_lift_monitor(
             key=lambda r: (-r.reinforcement, r.particle_id),
         )[:RETENTION_COHORT]
     )
-    ranker = LiftRanker(rows)
+    ranker = LiftRanker(rows, press_weight)
     widest = max(sizes, default=0)
 
     def reading(lam: float) -> list[SweepRow]:

@@ -17,7 +17,7 @@ from typing import Any, Literal
 import httpx
 
 from particles import egress, secrets
-from particles.url_safety import ValidatingTransport
+from particles.url_safety import ValidatingTransport, host_is_loopback
 
 log = logging.getLogger(__name__)
 
@@ -211,7 +211,7 @@ def _origin_bound_headers_hook() -> Any:
 
 def _egress_check(request: httpx.Request, purpose: str) -> None:
     port = request.url.port or egress.host_port(str(request.url))[1]
-    egress.check(request.url.host, port, purpose)
+    egress.check(request.url.raw_host.decode("ascii"), port, purpose)
 
 
 class EgressTransport(httpx.AsyncHTTPTransport):
@@ -358,6 +358,26 @@ async def get_capped(
         # after the stream context closes.
         resp._content = b"".join(chunks)
     return resp
+
+
+class OtherHostAnswered(ValueError):
+    """A redirect took a request to a host other than the one it asked."""
+
+
+def require_same_host(resp: httpx.Response, url: str) -> None:
+    """Refuse an answer that a host other than ``url``'s served.
+
+    An importer that reads a site's API records what the answer says as that
+    site's word, the author included, so an answer from wherever a redirect led
+    is not one (security review 2026-12-23-1, RD2 and RD5).
+
+    Raises:
+        OtherHostAnswered: The final hop's host is not ``url``'s.
+    """
+    asked = httpx.URL(url).raw_host.decode("ascii")
+    served = httpx.URL(str(resp.url)).raw_host.decode("ascii")
+    if served != asked:
+        raise OtherHostAnswered(f"{asked} redirected to {served}, which is not read: {url}")
 
 
 # Default transient codes worth retrying. 502/503/504 are upstream/load-balancer
@@ -516,3 +536,44 @@ def service_credential(service: ServiceName) -> str | None:
             return secrets.get_numista_api_key()
         case "notion":
             return secrets.get_notion_api_key()
+
+
+def is_configured_engine(url: str) -> bool:
+    """Whether ``url`` is the engine this installation's token belongs to (RC1).
+
+    With ``engine.base_url`` set, that is the same scheme, host, port and path.
+    The path counts because one host can serve several engines. With none set,
+    only an engine on this machine qualifies, which is where a local install
+    mints its keys. An address that does not parse never does.
+    """
+    from particles.config import get_config
+
+    configured = get_config().engine.base_url
+    try:
+        here = httpx.URL(url)
+        if not configured:
+            return host_is_loopback(here.host)
+        engine = httpx.URL(configured)
+    except httpx.InvalidURL:
+        return False
+    # The raw path, as the request will carry it: a decoded one would let an
+    # encoded slash pass for the engine's own path.
+    return (_origin(here), here.raw_path.rstrip(b"/")) == (
+        _origin(engine),
+        engine.raw_path.rstrip(b"/"),
+    )
+
+
+def engine_token_for(url: str) -> str | None:
+    """The engine token to send to ``url``, or ``None`` when ``url`` is not its engine (RC1).
+
+    The one way a client turns the installation's engine token into a request
+    header (``tests/test_engine_token_destination.py`` fails on any other). The
+    address may come from somebody else, as a ``particles::`` remote does, so
+    the destination is checked here rather than at each caller. The token is not
+    read at all for another address, so its file's checks do not run either.
+
+    Raises:
+        EngineTokenFileError: as ``secrets.get_engine_token_optional`` does.
+    """
+    return secrets.get_engine_token_optional() if is_configured_engine(url) else None

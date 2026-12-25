@@ -52,7 +52,13 @@ from typing import Any
 
 #: Event types whose PARTICLE refs name the beliefs an explicit write retired.
 GESTURE_RETIREMENT_EVENTS: frozenset[str] = frozenset(
-    {"PARTICLE_SUPERSEDED", "PARTICLE_RETRACTED", "SOURCE_RETRACTED", "REVIEW_RESOLVED"}
+    {
+        "PARTICLE_SUPERSEDED",
+        "PARTICLE_RETRACTED",
+        "SOURCE_RETRACTED",
+        "REVIEW_RESOLVED",
+        "UNEXAMINED_BELIEFS_RETIRED",
+    }
 )
 #: The event type a review writes once per INCONSISTENCY record it resolves.
 REVIEW_EVENT = "REVIEW_RESOLVED"

@@ -62,6 +62,7 @@ LLMPurpose = Literal[
     "verification",
     "subject_resolution",
     "use_judge",
+    "group_title",
 ]
 
 
@@ -338,7 +339,11 @@ def _get_adapters() -> dict[str, AdapterFactory]:
 
 
 def adapter_kinds() -> frozenset[str]:
-    """The registered adapter-kind names — ``LLMConfig`` validates against this."""
+    """The registered adapter-kind names.
+
+    ``LLMConfig`` does not validate against this set: an unknown kind fails
+    when :func:`get_provider` builds the provider.
+    """
     return frozenset(_get_adapters())
 
 
@@ -598,6 +603,27 @@ async def complete_with_provider_model(
             **opts,
         )
     return text, provider.provider_model
+
+
+def would_batch(purpose: LLMPurpose, requests: int) -> bool:
+    """Whether :func:`complete_many` would submit ``requests`` latency-tolerant calls as a batch.
+
+    The same test :func:`complete_many_with_provider_model` applies: batching
+    on, at least ``llm.batch.min_requests`` requests, a provider with a batch
+    API, and, inside a consolidation run, batch-wait budget left.
+    A caller that keeps per-item progress and breaker checks on its sequential
+    path asks this first, so it takes the set path only when a batch would
+    actually go. It does not resolve an egress refusal.
+    """
+    from particles.config import get_config
+
+    batch_cfg = get_config().llm.batch
+    if not batch_cfg.enabled or requests < batch_cfg.min_requests:
+        return False
+    if not isinstance(get_provider(purpose), BatchCompletionProvider):
+        return False
+    budget = current_batch_wait_budget()
+    return budget is None or budget.can_submit()
 
 
 async def complete_many(

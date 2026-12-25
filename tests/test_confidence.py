@@ -262,7 +262,7 @@ class TestDerivedAbstractionConfidence:
         schema_file = Path(__file__).parents[1] / "artifacts" / "schemas" / "particle.schema.json"
         schema = json.loads(schema_file.read_text())
         artifact_enum = set(
-            schema["$defs"]["Confidence"]["properties"]["calibration_source"]["enum"]
+            schema["$defs"]["Confidence"]["properties"]["calibration_source"]["x-open-enum"]
         )
         assert artifact_enum == {m.value for m in CalibrationSource}
 

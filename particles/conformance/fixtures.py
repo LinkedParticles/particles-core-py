@@ -33,6 +33,7 @@ from pathlib import Path
 import yaml
 
 from particles.core.schema import Snapshot
+from particles.render.markdown import atomic_write_bytes, atomic_write_text
 
 
 @dataclass(frozen=True)
@@ -148,11 +149,12 @@ def write_fixture(
         "expected_acceptors": expected_acceptors or [],
         "notes": notes,
     }
-    (fixture_dir / "manifest.yaml").write_text(
-        yaml.safe_dump(manifest, sort_keys=False, allow_unicode=True), encoding="utf-8"
+    atomic_write_text(
+        fixture_dir / "manifest.yaml",
+        yaml.safe_dump(manifest, sort_keys=False, allow_unicode=True),
     )
-    (fixture_dir / "content.bin").write_bytes(content)
-    (fixture_dir / "snapshot.json").write_text(snapshot.model_dump_json(indent=2), encoding="utf-8")
+    atomic_write_bytes(fixture_dir / "content.bin", content)
+    atomic_write_text(fixture_dir / "snapshot.json", snapshot.model_dump_json(indent=2))
 
     _register_in_manifest(
         output_dir / "MANIFEST.yaml", fixture_id, source_type, expected_acceptors or []
@@ -182,7 +184,7 @@ def _register_in_manifest(
     fixtures.sort(key=lambda f: str(f.get("id")))
     header = text.split("\nfixtures:", 1)[0].rstrip() if "fixtures:" in text else _MANIFEST_HEADER
     body = yaml.safe_dump({"fixtures": fixtures}, sort_keys=False, allow_unicode=True)
-    manifest_path.write_text(f"{header}\n\n{body}", encoding="utf-8")
+    atomic_write_text(manifest_path, f"{header}\n\n{body}")
 
 
 def compute_corpus_hash(fixture_dir: Path) -> str:

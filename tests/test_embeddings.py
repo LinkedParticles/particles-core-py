@@ -275,6 +275,13 @@ def test_the_encoder_is_fetched_at_a_pinned_revision(monkeypatch: pytest.MonkeyP
         def encode(self, *a: object, **k: object) -> list[list[float]]:
             return [[0.0]]
 
+    fetched: list[tuple[str, object]] = []
+
+    def download(repo: str, name: str, **kwargs: object) -> str:
+        fetched.append((repo, kwargs["revision"]))
+        return f"/cache/snapshot/{name}"
+
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", download)
     monkeypatch.setitem(
         sys.modules, "sentence_transformers", types.SimpleNamespace(SentenceTransformer=_ST)
     )
@@ -285,27 +292,5 @@ def test_the_encoder_is_fetched_at_a_pinned_revision(monkeypatch: pytest.MonkeyP
         assert ep.get_embedding_model() is not None
     finally:
         ep.set_embedding_model(original)
-    assert seen == [{"model_id": ep.EMBEDDING_MODEL_ID, "revision": ep.EMBEDDING_MODEL_REVISION}]
-
-
-def test_offline_load_takes_only_the_pinned_revision() -> None:
-    """Under a refusing posture the encoder loads the pinned revision or nothing (Q58).
-
-    A cache whose ``main`` ref another tool refreshed from the hub would
-    otherwise decide which weights load.
-    """
-    from typing import Any
-
-    from particles import embeddings as ep
-
-    calls: list[dict[str, Any]] = []
-
-    def loader(model_id: str, **kwargs: Any) -> object:
-        calls.append(kwargs)
-        if kwargs.get("revision") == ep.EMBEDDING_MODEL_REVISION:
-            raise OSError("pinned snapshot not in the cache")
-        return object()
-
-    with pytest.raises(OSError, match=ep.EMBEDDING_MODEL_REVISION):
-        ep._load_cached(loader)
-    assert calls == [{"revision": ep.EMBEDDING_MODEL_REVISION, "local_files_only": True}]
+    assert seen == [{"model_id": "/cache/snapshot"}]
+    assert set(fetched) == {(ep.EMBEDDING_MODEL_REPO, ep.EMBEDDING_MODEL_REVISION)}

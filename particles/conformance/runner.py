@@ -48,6 +48,7 @@ from particles.conformance.profile import (
     load_profile,
     profile_path,
 )
+from particles.core.open_enum import decode_known
 from particles.core.schema import (
     AssertionModality,
     Confidence,
@@ -104,7 +105,7 @@ def _ladder_particle(stub: LadderParticleStub) -> Particle:
         content="conformance vector",
         confidence=Confidence(value=0.5),
         uncertainty_nature=UncertaintyNature(stub.uncertainty_nature),
-        assertion_modality=AssertionModality(stub.assertion_modality),
+        assertion_modality=decode_known(AssertionModality, stub.assertion_modality),
         asserted_by="conformance-runner",
     )
 

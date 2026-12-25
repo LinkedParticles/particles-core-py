@@ -21,12 +21,17 @@ effective_conf     — derived at query time; never stored
 
 from __future__ import annotations
 
-from enum import StrEnum
-
 from particles.config import get_config
+from particles.core.open_enum import OpenStrEnum, is_unrecognised
 
 
-class CalibrationSource(StrEnum):
+class CalibrationSource(OpenStrEnum):
+    """How ``confidence.value`` was calibrated: an open enum.
+
+    An unknown source reads as ``EXTRACTOR_DIRECT`` wherever calibration earns
+    credit, and as the protected side wherever it guards a claim.
+    """
+
     EXTRACTOR_DIRECT = "EXTRACTOR_DIRECT"  # raw model output; lowest trust
     AGENT_ASSERTED = "AGENT_ASSERTED"  # agent self-report (MCP write); uncalibrated
     CALIBRATED_BENCHMARK = "CALIBRATED_BENCHMARK"  # post-hoc calibrated; medium trust
@@ -75,7 +80,14 @@ def compute_effective_confidence(
     capped_value = value
     if calibration_source is not None:
         cap = get_config().confidence.uncalibrated_cap
-        if cap.enabled and calibration_source in cap.sources:
+        # An unknown source earns no more than the least-credited known one,
+        # raw extractor output.
+        source = (
+            CalibrationSource.EXTRACTOR_DIRECT
+            if is_unrecognised(calibration_source)
+            else calibration_source
+        )
+        if cap.enabled and source in cap.sources:
             capped_value = min(capped_value, cap.cap_value)
     return min(
         1.0,
@@ -147,6 +159,19 @@ def merge_co_evidential_confidence(
         product *= 1.0 - bounded
 
     return min(1.0, max(0.0, 1.0 - product))
+
+
+def merge_co_evidential_parts(parts: list[list[tuple[float, str]]]) -> float:
+    """The merged confidence of a co-evidential group cut into parts.
+
+    Each part is merged with :func:`merge_co_evidential_confidence`, and the
+    group shows the highest. A group a model verdict joined is cut where only
+    the verdict link holds it together, so the verdict adds no corroboration:
+    a group of one part merges exactly as before. Empty parts are ignored; no
+    part at all returns 0.0.
+    """
+    merged = [merge_co_evidential_confidence(part) for part in parts if part]
+    return max(merged, default=0.0)
 
 
 def derive_abstraction_confidence(premise_values: list[float]) -> float:

@@ -25,9 +25,11 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -58,6 +60,31 @@ EMBEDDING_MODEL_ID = "all-MiniLM-L6-v2"
 # (security review P38). Move it deliberately: new weights can move vectors
 # while the id above stays the same.
 EMBEDDING_MODEL_REVISION = "1110a243fdf4706b3f48f1d95db1a4f5529b4d41"
+
+#: The Hub repository that holds the model: the id above in the library's
+#: default organization.
+EMBEDDING_MODEL_REPO = f"sentence-transformers/{EMBEDDING_MODEL_ID}"
+
+# The files of that commit the encoder loads. The repository also holds ONNX,
+# OpenVINO and other weight formats, which are several times the size and unused.
+_ENCODER_FILES = (
+    "1_Pooling/config.json",
+    "config.json",
+    "config_sentence_transformers.json",
+    "model.safetensors",
+    "modules.json",
+    "sentence_bert_config.json",
+    "special_tokens_map.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "vocab.txt",
+)
+
+# The ones a cached copy may lack. Without any other file the library fails or,
+# worse, builds a default model whose vectors differ under the same id.
+_OPTIONAL_ENCODER_FILES = frozenset(
+    {"config_sentence_transformers.json", "special_tokens_map.json", "vocab.txt"}
+)
 
 
 def get_embedding_model_id() -> str:
@@ -331,22 +358,80 @@ def _apply_progress_bar_config() -> None:
     )
 
 
-def _load_cached(loader: Any) -> Any:
-    """Load the pinned revision of the encoder from the local cache only.
+def encoder_cache_dir() -> str:
+    """The Hugging Face cache the encoder is read from, refused when it is relative.
 
-    Never the cache's ``main`` ref: that names whatever another tool last
-    fetched from the hub, so it would decide which weights load (security
-    review Q58). A cache holding only another revision loads nothing, and the
-    caller disables semantic features with the reason.
+    ``HF_HUB_CACHE``, ``HF_HOME`` and ``XDG_CACHE_HOME`` place it. A relative
+    value names a directory of whatever folder the command runs in, so a cloned
+    repository could ship the model, and a model may name Python of its own to
+    import (security review 2026-12-24-1, RE20).
+
+    Raises:
+        OSError: The configured cache is a relative path.
     """
-    try:
-        return loader(EMBEDDING_MODEL_ID, revision=EMBEDDING_MODEL_REVISION, local_files_only=True)
-    except Exception as exc:
+    from huggingface_hub import constants
+
+    cache = str(constants.HF_HUB_CACHE)
+    if not os.path.isabs(cache):
         raise OSError(
-            f"revision {EMBEDDING_MODEL_REVISION} of {EMBEDDING_MODEL_ID} is not in the local "
-            "cache; fetch it once with huggingface.co allowed (`hf download "
-            f"sentence-transformers/{EMBEDDING_MODEL_ID} --revision {EMBEDDING_MODEL_REVISION}`)"
-        ) from exc
+            f"the Hugging Face cache {cache!r} is a relative path, which the working directory "
+            "would supply; set HF_HOME, HF_HUB_CACHE or XDG_CACHE_HOME to an absolute path"
+        )
+    return cache
+
+
+def _encoder_snapshot(*, offline: bool) -> str:
+    """Return the absolute path of the pinned revision in the Hugging Face cache.
+
+    ``SentenceTransformer`` takes a path or a Hub id in one argument and tries
+    the path first, so an id is a relative path: a directory of that name in
+    the working directory would load as the model, and a local model may name a
+    Python module of its own to import. The loader is therefore only ever given
+    this absolute path, never an id.
+
+    The pinned revision only, never the cache's ``main`` ref: that names
+    whatever another tool last fetched from the hub, so it would decide which
+    weights load (security review Q58).
+
+    Args:
+        offline: Read the cache only. Otherwise a missing file is downloaded,
+            and a complete copy is used without asking the Hub.
+
+    Raises:
+        OSError: The cache holds no complete copy of the revision, and it was
+            not or could not be downloaded, or the cache is a relative path.
+    """
+    from huggingface_hub import hf_hub_download
+
+    cache_dir = encoder_cache_dir()
+
+    # One file at a time: a cached file at a pinned commit is returned without
+    # a request, and unlike ``snapshot_download`` this adds no file listing to
+    # the cache, which the published image's encoder check refuses.
+    snapshot: Path | None = None
+    for name in sorted(_ENCODER_FILES, key=_OPTIONAL_ENCODER_FILES.__contains__):
+        try:
+            found = hf_hub_download(
+                EMBEDDING_MODEL_REPO,
+                name,
+                revision=EMBEDDING_MODEL_REVISION,
+                cache_dir=cache_dir,
+                local_files_only=offline,
+            )
+        except Exception as exc:
+            if name in _OPTIONAL_ENCODER_FILES:
+                continue
+            if not offline:
+                raise
+            raise OSError(
+                f"revision {EMBEDDING_MODEL_REVISION} of {EMBEDDING_MODEL_ID} is not complete in "
+                "the local cache; fetch it once with huggingface.co allowed (`hf download "
+                f"{EMBEDDING_MODEL_REPO} --revision {EMBEDDING_MODEL_REVISION}`)"
+            ) from exc
+        if name == "config.json":
+            snapshot = Path(found).absolute().parent
+    assert snapshot is not None  # config.json is required, so the loop set it
+    return str(snapshot)
 
 
 def get_embedding_model() -> EmbeddingModel | None:
@@ -375,13 +460,11 @@ def get_embedding_model() -> EmbeddingModel | None:
             ) as span:
                 span.set_attribute("embed.model_id", EMBEDDING_MODEL_ID)
                 try:
-                    if offline:
-                        inner = _load_cached(SentenceTransformer)
-                    else:
+                    if not offline:
                         _use_hub_client_writing_no_key_log()
-                        inner = SentenceTransformer(  # type: ignore[no-untyped-call,unused-ignore]
-                            EMBEDDING_MODEL_ID, revision=EMBEDDING_MODEL_REVISION
-                        )
+                    inner = SentenceTransformer(  # type: ignore[no-untyped-call,unused-ignore]
+                        _encoder_snapshot(offline=offline)
+                    )
                 except Exception as exc:
                     span.set_attribute("error.type", type(exc).__name__)
                     span.set_status(trace.Status(trace.StatusCode.ERROR))

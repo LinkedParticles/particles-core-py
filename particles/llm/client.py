@@ -38,7 +38,7 @@ from particles.secrets import (
     get_anthropic_base_url_optional,
     scheduled_client_cache,
 )
-from particles.url_safety import is_cleartext_remote, url_without_userinfo
+from particles.url_safety import is_cleartext_remote, shown_url
 
 log = logging.getLogger(__name__)
 
@@ -54,7 +54,7 @@ def _warn_plaintext_key_once(base_url: str) -> None:
         "The Anthropic API key is being sent over an unencrypted connection to %s "
         "(llm.anthropic_allow_plaintext_key is set). Anyone on the network path "
         "can read it.",
-        url_without_userinfo(base_url),
+        shown_url(base_url),
     )
 
 
@@ -75,7 +75,7 @@ def _check_plaintext_base_url(base_url: str | None = None) -> None:
         _warn_plaintext_key_once(base_url)
         return
     raise PlaintextKeyRefused(
-        f"Refusing to send the Anthropic API key to {url_without_userinfo(base_url)} "
+        f"Refusing to send the Anthropic API key to {shown_url(base_url)} "
         "over unencrypted "
         "http:// (ANTHROPIC_BASE_URL). Use https://, or reach the gateway through "
         "a loopback hop (an SSH or Tailscale forward to http://127.0.0.1). To send "

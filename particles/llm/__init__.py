@@ -67,6 +67,7 @@ from particles.llm.registry import (
     provider_for_selection,
     purpose_allowed,
     selection_endpoint,
+    would_batch,
 )
 from particles.llm.replay import ReplayMode, ReplayStats, render_replay_line, replay_scope
 from particles.llm.usage import (
@@ -128,6 +129,7 @@ __all__ = [
     "replay_scope",
     "retry_on_rate_limit",
     "selection_endpoint",
+    "would_batch",
     "set_client",
     "track_usage",
 ]

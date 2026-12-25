@@ -67,7 +67,7 @@ from particles.llm.registry import (
 )
 from particles.llm.usage import record_usage
 from particles.secrets import redact_known_secrets
-from particles.url_safety import is_cleartext_remote, url_without_userinfo
+from particles.url_safety import is_cleartext_remote, shown_url
 
 log = logging.getLogger(__name__)
 
@@ -144,7 +144,7 @@ def _warn_plaintext_key_once(name: str, base_url: str) -> None:
         "connection to %s (allow_plaintext_key is set). Anyone on the network "
         "path can read it.",
         name,
-        url_without_userinfo(base_url),
+        shown_url(base_url),
     )
 
 
@@ -162,7 +162,7 @@ def _check_plaintext_key(name: str, base_url: str, *, allow: bool) -> None:
         return
     raise PlaintextKeyRefused(
         f"Refusing to send the llm.providers.{name} API key to "
-        f"{url_without_userinfo(base_url)} over "
+        f"{shown_url(base_url)} over "
         "unencrypted http://. Use https://, or reach the endpoint through a "
         "loopback hop (an SSH or Tailscale forward to http://127.0.0.1). To send "
         f"it anyway on a network you trust end to end, set "

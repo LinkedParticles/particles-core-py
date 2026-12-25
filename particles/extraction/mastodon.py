@@ -66,7 +66,7 @@ from particles.extraction.general import (
     NormalizedDocument,
 )
 from particles.extraction.incremental import ChunkUnit, extract_with_carry_forward
-from particles.http import get_capped
+from particles.http import get_capped, require_same_host
 
 log = logging.getLogger(__name__)
 
@@ -166,6 +166,7 @@ def _context_api_url(instance: str, status_id: str) -> str:
 async def _fetch_json(client: Any, url: str) -> dict[str, Any] | None:
     """GET ``url`` and return the decoded JSON dict (or ``None`` on a non-dict response)."""
     resp = await get_capped(client, url)
+    require_same_host(resp, url)
     resp.raise_for_status()
     try:
         data = resp.json()
@@ -430,7 +431,9 @@ class MastodonExtractor:
 # set, but introduces Markdown markers we'd then have to undo), so a
 # minimal in-module stripper is the cheaper option.
 
-_HTML_TAG_RE = re.compile(r"<[^>]+>")
+# A tag holds no further ``<``, so a run of them costs one step each and not a
+# scan to the end of the text from every one (security review RC11).
+_HTML_TAG_RE = re.compile(r"<[^<>]+>")
 _HTML_PARAGRAPH_END_RE = re.compile(r"</p\s*>", re.IGNORECASE)
 _HTML_BR_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
 

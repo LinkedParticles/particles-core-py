@@ -15,8 +15,10 @@ Four things live here, so the writer (the distiller) and the readers (the
 extractor and the append-only delta read) agree on one syntax:
 
 * :func:`format_turn_heading` writes a heading, marked or plain;
-* :func:`escape_mark_lines` escapes a body line shaped like a mark with a
-  leading backslash, so a pasted transcript can never date a session;
+* :func:`escape_mark_lines` escapes a body line shaped like a turn heading,
+  dated or not, or like the distiller's tool-call summary, with a leading
+  backslash, so a pasted transcript can neither date a session, open a turn in
+  another speaker's name, nor pose as something the agent did;
 * :func:`mark_days` and :func:`day_at` say which day is in force at a point
   of a text;
 * :func:`reduce_marks` turns a marked text back into its unmarked form, with
@@ -45,8 +47,23 @@ TURN_HEADER = re.compile(rf"## (?:{_SPEAKERS})(?:{MARK_SEPARATOR}{_DATE})?\n\n")
 # A mark is a whole line and nothing else; an escaped line starts with a
 # backslash and so never matches.
 _MARK_RE = re.compile(rf"^## (?:{_SPEAKERS}){MARK_SEPARATOR}({_DATE})$", re.M)
-# A body line shaped like a mark, escaped or not: escaping adds one backslash.
-_MARK_SHAPED_RE = re.compile(rf"^(\\*## (?:{_SPEAKERS}){MARK_SEPARATOR}{_DATE})$", re.M)
+# Every character ``str.splitlines`` ends a line at. The extractor's view of a
+# transcript is rebuilt line by line with it, so a heading set off by any of
+# these stands on a line of its own there (security review 2026-12-23-1, RD7).
+LINE_BREAKS = "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+_LINE_START = rf"(?<![^{LINE_BREAKS}])"
+_LINE_END = rf"(?![^{LINE_BREAKS}])"
+# Blanks that end no line. A tool-call summary is read at any indent
+# (``operations/utility_mining.py``, ``extraction/tool_turns.py``).
+_BLANKS = "\t\x1f \xa0\u1680\u2000-\u200a\u202f\u205f\u3000"
+_TOOL_OPENING = r"\[[Tt][Oo][Oo][Ll]:"
+# A body line shaped like one the distiller writes (a turn heading, or a
+# ``[tool: ...]`` summary), escaped or not: escaping adds one backslash. Trailing
+# blanks are allowed, since a reader sees a heading either way.
+_RESERVED_LINE_RE = re.compile(
+    rf"{_LINE_START}(\\*(?:## (?:{_SPEAKERS})(?:{MARK_SEPARATOR}{_DATE})?[ \t]*{_LINE_END}"
+    rf"|[{_BLANKS}]*{_TOOL_OPENING}))"
+)
 
 _SEP_BYTES = MARK_SEPARATOR.encode("utf-8")
 _DATE_BYTES = _DATE.encode("ascii")
@@ -54,8 +71,28 @@ _DATE_BYTES = _DATE.encode("ascii")
 _MARK_BYTES_RE = re.compile(
     rb"^## (?:User|Assistant)(" + re.escape(_SEP_BYTES) + _DATE_BYTES + rb")$", re.M
 )
+# The line boundaries of :data:`LINE_BREAKS` in UTF-8. A lookbehind has one
+# width, so the two- and three-byte breaks are alternatives of their own.
+_BYTE_BREAK = rb"\n\r\v\f\x1c-\x1e"
+_WIDE_BREAKS = (b"\xc2\x85", b"\xe2\x80\xa8", b"\xe2\x80\xa9")
+_LINE_START_BYTES = (
+    rb"(?:(?<![^" + _BYTE_BREAK + rb"])|" + b"|".join(b"(?<=%s)" % w for w in _WIDE_BREAKS) + rb")"
+)
+_LINE_END_BYTES = rb"(?:(?![^" + _BYTE_BREAK + rb"])|(?=" + b"|".join(_WIDE_BREAKS) + rb"))"
+_BLANK_BYTES = (
+    rb"(?:[\t\x1f ]|\xc2\xa0|\xe1\x9a\x80|\xe2\x80[\x80-\x8a\xaf]|\xe2\x81\x9f|\xe3\x80\x80)*"
+)
 _ESCAPED_BYTES_RE = re.compile(
-    rb"^(\\)\\*## (?:User|Assistant)" + re.escape(_SEP_BYTES) + _DATE_BYTES + rb"$", re.M
+    _LINE_START_BYTES
+    + rb"(\\)\\*(?:## (?:User|Assistant)(?:"
+    + re.escape(_SEP_BYTES)
+    + _DATE_BYTES
+    + rb")?[ \t]*"
+    + _LINE_END_BYTES
+    + rb"|"
+    + _BLANK_BYTES
+    + _TOOL_OPENING.encode("ascii")
+    + rb")"
 )
 
 
@@ -67,20 +104,23 @@ def format_turn_heading(speaker: str, day: date | None = None) -> str:
 
 
 def escape_mark_lines(text: str) -> str:
-    """``text`` with one more leading backslash on every line shaped like a mark.
+    """``text`` with one more leading backslash on every line shaped like the distiller's own.
 
-    A turn's own words can contain such a line (a pasted transcript, a session
-    quoting the record that defines marks). Unescaped, it would read as the
-    distiller's mark and date every later act of the session.
+    A turn's own words can contain such a line (a pasted transcript, a fetched
+    page, a session quoting the record that defines marks). Unescaped, a dated
+    one would read as the distiller's mark and date every later act of the
+    session, and any of them would open a turn, so words an assistant repeated
+    from a page would read as the user's own (security review RC13). A line is
+    what ``str.splitlines`` calls one, as it is to the extractor (RD7). A quoted
+    ``[tool: ...]`` line would count as an action the agent took, so it is
+    escaped too (RE9). The writer of a real summary adds it after this ran.
     """
-    if MARK_SEPARATOR not in text:
-        return text
-    return _MARK_SHAPED_RE.sub(r"\\\1", text)
+    return _RESERVED_LINE_RE.sub(r"\\\1", text)
 
 
 def unescape_mark_lines(text: str) -> str:
     """Recover one turn body by undoing a single round of mark escaping."""
-    return _MARK_SHAPED_RE.sub(lambda match: match[0].removeprefix("\\"), text)
+    return _RESERVED_LINE_RE.sub(lambda match: match[0].removeprefix("\\"), text)
 
 
 def mark_days(text: str) -> list[tuple[int, date]]:
@@ -107,7 +147,7 @@ class Reduction:
     """A text with its day marks reduced to plain headings, and the offset map.
 
     ``text`` is the unmarked form: every mark heading loses its separator and
-    date, and every escaped mark-shaped line loses the one backslash the
+    date, and every escaped heading-shaped line loses the one backslash the
     escape added. ``cuts`` are the removed spans of the original, as
     ``(start, length)`` in ascending order.
     """
@@ -147,8 +187,6 @@ def reduce_marks(content: bytes) -> Reduction:
 
     The identity, with no cuts, on a text that carries no mark and no escape.
     """
-    if _SEP_BYTES not in content:
-        return Reduction(text=content, cuts=())
     cuts = sorted(
         [(m.start(1), m.end(1) - m.start(1)) for m in _MARK_BYTES_RE.finditer(content)]
         + [(m.start(1), 1) for m in _ESCAPED_BYTES_RE.finditer(content)]

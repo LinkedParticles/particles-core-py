@@ -23,6 +23,7 @@ from collections.abc import Awaitable, Callable
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from particles.core.open_enum import is_recognised
 from particles.core.schema import ApplicabilityClause, Snapshot, TrustLensDefinition
 from particles.extraction.general import ExtractionResult
 
@@ -86,6 +87,20 @@ class TrustLensExtractor:
         except (UnicodeDecodeError, ValidationError, ValueError) as exc:
             log.warning("TrustLensExtractor: invalid TrustLensDefinition JSON: %s", exc)
             return ExtractionResult(quality_notes=[f"Invalid TrustLensDefinition JSON: {exc}"])
+        unknown = sorted(
+            {
+                m.value
+                for rule in lens.modality_rules
+                for m in (rule.modality, rule.when)
+                if m is not None and not is_recognised(m)
+            }
+        )
+        if unknown:
+            # A lens is operator policy this SDK is about to adopt, so a
+            # modality it does not know is a mistake, not a newer record.
+            note = f"Invalid TrustLensDefinition: unknown assertion modality {', '.join(unknown)}"
+            log.warning("TrustLensExtractor: %s", note)
+            return ExtractionResult(quality_notes=[note])
 
         n_entries = len(lens.statements) + len(lens.url_rules) + len(lens.extractor_weights)
         if session is None or _lens_sink is None:

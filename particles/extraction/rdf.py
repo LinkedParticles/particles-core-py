@@ -41,6 +41,7 @@ import json
 import logging
 import re
 from contextlib import contextmanager
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
@@ -660,7 +661,7 @@ class RdfExtractor:
         # Every parse the extractor performs runs inside the guard, so a
         # retrieval the scrub above did not recognise is refused rather than
         # performed.
-        with no_remote_retrieval() as refused:
+        with no_remote_retrieval() as refused, bounded_decimals():
             dataset, fmt, parse_note = _parse(payload, hint)
         if refused:
             listed = ", ".join(sorted(set(refused)))
@@ -681,6 +682,42 @@ class RdfExtractor:
             fmt,
         )
         return ExtractionResult(candidates=candidates, quality_notes=notes)
+
+
+#: The most digits a decimal literal may be written out to. Past it the literal
+#: keeps the form the document gave it.
+_MAX_DECIMAL_DIGITS = 1000
+
+
+@contextmanager
+def bounded_decimals() -> Iterator[None]:
+    """Keep rdflib from writing a decimal literal out at a length the document chose.
+
+    rdflib rewrites each typed literal in its canonical form as it parses, and
+    a decimal's has no exponent, so a literal of a few bytes (``1e4000000``)
+    becomes one of millions (security review RC11). Returning no canonical form
+    leaves the literal as written. Process-wide for the parse and restored on
+    exit, as :func:`no_remote_retrieval` is.
+    """
+    from rdflib import term
+
+    # Reached by attribute: it is private to rdflib, which exposes no seam for
+    # this short of switching canonical forms off for every type.
+    name = "_castPythonToLiteral"
+    original = getattr(term, name)
+
+    def cast(obj: Any, datatype: Any) -> Any:
+        if isinstance(obj, Decimal) and obj.is_finite():
+            _, digits, exponent = obj.as_tuple()
+            if len(digits) + abs(int(exponent)) > _MAX_DECIMAL_DIGITS:
+                return None, None
+        return original(obj, datatype)
+
+    setattr(term, name, cast)
+    try:
+        yield
+    finally:
+        setattr(term, name, original)
 
 
 def _parse(content: bytes, entry_uri: str | None) -> tuple[Dataset | None, str | None, str | None]:

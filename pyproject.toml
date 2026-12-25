@@ -19,7 +19,7 @@
 # version and advance together.
 [project]
 name = "linkedparticles-core"
-version = "1.263.7"
+version = "1.303.35"
 description = "Store-free client library for Particles: define, validate, serialize, and extract provenance-tracked belief particles"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -118,12 +118,13 @@ dependencies = [
     "rdflib>=7.0,<8",
     "jsonschema>=4.22",
     # Deposited PDFs are attacker-influenced input on the runtime path, so this
-    # is a direct dependency floor rather than an environment constraint. 6.21.1
+    # is a direct dependency floor rather than an environment constraint. 7.2.0
     # is the first release with every published advisory fixed, the latest
-    # being CVE-2026-113786 (GHSA-php9-fj8v-98fj, GHSA-v247-6f48-mgcj and
-    # GHSA-w23x-9jrw-r45c were fixed in 6.19.0, CVE-2026-71852 /
+    # being CVE-2026-150312 (CVE-2026-119204 to CVE-2026-119209 were fixed in
+    # 6.21.4, CVE-2026-113786 in 6.21.1, GHSA-php9-fj8v-98fj,
+    # GHSA-v247-6f48-mgcj and GHSA-w23x-9jrw-r45c in 6.19.0, CVE-2026-71852 /
     # CVE-2026-71870 in 6.15.0).
-    "pypdf>=6.21.1",
+    "pypdf>=7.2.0",
     "html2text>=2024.2",
     "lxml-stubs>=0.5.1",
     # Observability API only: a small, pure-Python, no-op-by-default package.
@@ -152,6 +153,11 @@ vision = [
 Homepage = "https://linkedparticles.org"
 Documentation = "https://docs.linkedparticles.org"
 Repository = "https://github.com/LinkedParticles/particles-core-py"
+
+# The read-only git remote helper: `git clone particles::<engine URL>` serves a
+# store's belief history as a git repository, read over the engine's HTTP API.
+[project.scripts]
+git-remote-particles = "particles.git_remote.helper:main"
 
 [build-system]
 requires = ["hatchling==1.32.4"]

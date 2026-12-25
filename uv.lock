@@ -761,7 +761,7 @@ wheels = [
 
 [[package]]
 name = "linkedparticles-core"
-version = "1.303.35"
+version = "1.303.36"
 source = { editable = "." }
 dependencies = [
     { name = "anthropic" },

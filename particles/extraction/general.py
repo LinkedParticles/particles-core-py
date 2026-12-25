@@ -30,8 +30,9 @@ import re
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
+from functools import partial
 from typing import TYPE_CHECKING, Any, Literal
 
 from particles.config import get_config
@@ -42,6 +43,7 @@ from particles.core.episode import (
     EXTRACTOR_WRITER,
     reading_verdict,
 )
+from particles.core.open_enum import decode_known
 from particles.core.rung_ladder import EpisodeVerdict
 from particles.core.schema import (
     SCHEMA_VERSION,
@@ -70,6 +72,7 @@ from particles.core.validity import (
     VALID_FROM_CUE_KEY,
     ValidFromBasis,
 )
+from particles.core.work_fold import WorkPlacement
 from particles.extraction import polarity as _polarity_module
 from particles.extraction import scope as _scope_module
 from particles.extraction import session_artifacts as _session_artifacts_module
@@ -84,6 +87,7 @@ from particles.extraction.components import (
     record_component,
     record_prompt_components,
 )
+from particles.extraction.convert import html_to_markdown, off_loop
 from particles.extraction.day_marks import day_at, mark_days
 from particles.extraction.episode import EPISODE_DEFINITION
 from particles.extraction.polarity import (
@@ -103,6 +107,7 @@ from particles.extraction.structure import bind_subject_id, parse_structured_cla
 from particles.extraction.tool_turns import TOOL_TURN_RULE, mark_tool_turns
 
 if TYPE_CHECKING:
+    from pypdf import PdfReader
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from particles.extraction.incremental import ChunkUnit
@@ -568,8 +573,8 @@ _SESSION_DAYS_RULE = """
   above it in the text you are shown happened on the REFERENCE DATE. This is
   the turn's day. Resolve relative expressions in a turn ("yesterday", "next
   week") against the turn's day, not against the REFERENCE DATE. A line that
-  begins with a backslash ("\\## User · ...") is quoted text, never a
-  dated heading."""
+  begins with a backslash ("\\## User · ...", "\\## User") is quoted text,
+  never a turn heading: what follows it still belongs to the turn it is in."""
 
 # woven in only when the source is a session transcript (a source
 # type in ``extraction_validity.session_source_types``), so every other
@@ -752,11 +757,11 @@ def extract_prompt_components(
 ) -> list[PromptComponent]:
     """The components of one extraction prompt, in prompt order.
 
-    The single table the prompt is assembled from (:func:`_build_extract_prompt`)
-    and the extraction records as exercised (:func:`_build_llm_request`), so a
-    component's name cannot drift from its text. Each optional rule is one
-    component carrying both its rule text and its JSON-schema field; the output
-    schema is the last component (see :func:`assemble_prompt`).
+    The single table :func:`_build_llm_request` both assembles the prompt from
+    and records as exercised, so a component's name cannot drift from its text.
+    Each optional rule is one component carrying both its rule text and its
+    JSON-schema field; the output schema is the last component (see
+    :func:`assemble_prompt`).
     """
     table: list[PromptComponent | None] = [
         PromptComponent(PROMPT_RULES, _EXTRACT_RULES),
@@ -800,53 +805,6 @@ def extract_prompt_components(
         PromptComponent(PROMPT_REFERENCE_DATE, trailer=_REFERENCE_DATE_LINE),
     ]
     return [component for component in table if component is not None]
-
-
-def _build_extract_prompt(
-    *,
-    scope_enabled: bool,
-    modality_enabled: bool,
-    polarity_enabled: bool = False,
-    stance_enabled: bool = False,
-    validity_enabled: bool = False,
-    structure_enabled: bool = False,
-    tool_turns_present: bool = False,
-    context_present: bool = False,
-    session_source: bool = False,
-) -> str:
-    """Assemble the extraction prompt from :func:`extract_prompt_components`.
-
-    When ``scope_enabled``, the document-scope rule and ``scope``
-    JSON field are woven in; when ``modality_enabled``, the
-    assertion-modality rule and field; when ``polarity_enabled`` (
-    cap. 1), the claim-polarity rule and field; when ``stance_enabled``,
-    the endorsement-stance rule and fields; when
-    ``validity_enabled``, the event-anchored validity rule and the
-    ``valid_until`` / ``validity_confidence`` / ``validity_basis`` fields; when
-    ``structure_enabled``, the S-P-O annotation rule and the
-    ``structured_claim`` field. Disabling any feature removes exactly its rule
-    and field. The reference-resolution rule (0.16.0) is always present.
-
-    The prompt always ends with a ``{reference_date}`` placeholder
-    (``_REFERENCE_DATE_LINE``, the table's trailer), so relative time in a
-    claim can be resolved whichever rules are on. :func:`_call_llm`
-    substitutes it per call (the source's publication instant or the extraction
-    wall-clock); the substitution uses ``str.replace`` — never ``str.format`` —
-    because the JSON schema block contains literal braces.
-    """
-    return assemble_prompt(
-        extract_prompt_components(
-            scope_enabled=scope_enabled,
-            modality_enabled=modality_enabled,
-            polarity_enabled=polarity_enabled,
-            stance_enabled=stance_enabled,
-            validity_enabled=validity_enabled,
-            structure_enabled=structure_enabled,
-            tool_turns_present=tool_turns_present,
-            context_present=context_present,
-            session_source=session_source,
-        )
-    )
 
 
 #: Whether the source under extraction is a session transcript.
@@ -1237,6 +1195,10 @@ class CandidateParticle:
     # suppressed. Written by the gate in the Engine pipeline, never by an
     # extractor; empty on every candidate the gate did not qualify.
     qualified_subjects: dict[str, str] = field(default_factory=dict)
+    # subject name → the change or release identity the gate
+    # placed it at. A subset of ``qualified_subjects``'s names; written by the
+    # gate, never by an extractor.
+    work_refs: dict[str, WorkPlacement] = field(default_factory=dict)
     # SHA-256 of the LLM-prompt text that produced this candidate.
     # Set by ``extract_with_carry_forward``; passed through to the
     # ``SOURCE`` ProvenanceRef so the next re-extraction can carry the
@@ -1594,8 +1556,8 @@ class GeneralExtractor:
         whose decoding does not prefix this text falls back to the whole read.
         """
         try:
-            text, tool_turns = extraction_text(
-                content, is_markdown=is_markdown, mark_tools=mark_tools
+            text, tool_turns = await off_loop(
+                partial(extraction_text, content, is_markdown=is_markdown, mark_tools=mark_tools)
             )
         except Exception as exc:
             return ExtractionResult(quality_notes=[f"Decode error: {exc}"])
@@ -1895,10 +1857,6 @@ class GeneralExtractor:
                 reference_published_at=reference_published_at,
                 completion_pool=completion_pool,
             )
-        import io
-
-        from pypdf import PdfReader
-
         from particles.llm import VisionImage
 
         cfg = get_config().extraction
@@ -1914,8 +1872,7 @@ class GeneralExtractor:
         pdfium_doc = _open_pdfium_for_vision(content) if vcfg.enabled else None
         vision_pages_used = 0
 
-        reader = PdfReader(io.BytesIO(content))
-        page_count = len(reader.pages)
+        reader, page_count = await off_loop(_open_pdf, content, seconds=max_seconds)
         # Security: a hostile PDF can carry an enormous page count. Cap the
         # pages we process; record the truncation as a quality note.
         total = min(page_count, max_pages)
@@ -1957,7 +1914,19 @@ class GeneralExtractor:
                     idx,
                 )
                 break
-            page_text = page.extract_text() or ""
+            # On a thread, for what is left of the budget: one page can keep the
+            # parser busy far longer than the check above can see (RC11).
+            try:
+                left = max(0.0, max_seconds - (time.monotonic() - started))
+                page_text = await off_loop(page.extract_text, seconds=left) or ""
+            except TimeoutError:
+                all_notes.append(
+                    f"PDF_TIME_CAP: page {page_num} was still being read when the "
+                    f"{max_seconds:.0f}s budget ran out; it and any later page were "
+                    "skipped (extraction.max_pdf_seconds)"
+                )
+                log.warning("PDF page %d ran past the %.0fs budget", page_num, max_seconds)
+                break
             # Security: bound a single page's extracted text — a crafted page
             # can decompress to enormous strings.
             if len(page_text) > max_page_chars:
@@ -2068,10 +2037,6 @@ class GeneralExtractor:
         sequentially after the group returns. Candidates, notes, and page
         stats are assembled in page order, matching the sequential output.
         """
-        import io
-
-        from pypdf import PdfReader
-
         from particles.llm import VisionImage
 
         cfg = get_config().extraction
@@ -2084,8 +2049,7 @@ class GeneralExtractor:
         pdfium_doc = _open_pdfium_for_vision(content) if vcfg.enabled else None
         vision_pages_used = 0
 
-        reader = PdfReader(io.BytesIO(content))
-        page_count = len(reader.pages)
+        reader, page_count = await off_loop(_open_pdf, content, seconds=max_seconds)
         total = min(page_count, max_pages)
 
         head_notes: list[str] = []
@@ -2123,7 +2087,19 @@ class GeneralExtractor:
                 )
                 break
             parse_notes: list[str] = []
-            page_text = page.extract_text() or ""
+            # On a thread, for what is left of the budget: one page can keep the
+            # parser busy far longer than the check above can see (RC11).
+            try:
+                left = max(0.0, max_seconds - (time.monotonic() - started))
+                page_text = await off_loop(page.extract_text, seconds=left) or ""
+            except TimeoutError:
+                tail_notes.append(
+                    f"PDF_TIME_CAP: page {page_num} was still being read when the "
+                    f"{max_seconds:.0f}s budget ran out; it and any later page were "
+                    "skipped (extraction.max_pdf_seconds)"
+                )
+                log.warning("PDF page %d ran past the %.0fs budget", page_num, max_seconds)
+                break
             if len(page_text) > max_page_chars:
                 parse_notes.append(
                     f"PDF_PAGE_CHARS_CAP: page {page_num} extracted text truncated "
@@ -2515,9 +2491,11 @@ class _PlannedLLMCall:
     """
 
     request: CompletionRequest
-    response_schema: dict[str, Any]
+    response_schema: dict[str, Any] | None
     max_tokens: int
     images: list[VisionImage] | None = None
+    source_chars: int = 0
+    """Length of the source text sent, without the context shown before it."""
 
 
 @dataclass
@@ -2619,6 +2597,7 @@ def _build_llm_request(
         response_schema=schema,
         max_tokens=cfg.max_tokens,
         images=images,
+        source_chars=len(text),
     )
 
 
@@ -2642,7 +2621,7 @@ class ReplyTally:
     truncated: int = 0
     """Replies (after any retry) cut at the output budget: some claims were lost."""
     retried: int = 0
-    """Replies re-issued once at ``extraction.retry_max_tokens``."""
+    """Replies re-issued once: a budget failure, or an empty claim list checked again."""
     answered: int = 0
     """Calls the model answered with text, whatever the reply's shape."""
     refusals: list[Refusal] = field(default_factory=list)
@@ -2756,6 +2735,124 @@ def _finish_llm_reply(
     return _FinishedReply(candidates, notes, shape == "unparsed", shape)
 
 
+def _is_doubtful_empty(reply: _FinishedReply, planned: _PlannedLLMCall) -> bool:
+    """Whether a whole reply listed no claims for a text long enough to hold some.
+
+    A well-formed ``[]`` parses as a complete reading, so nothing downstream can
+    tell a source that holds no claims from a model that closed the array at
+    once. Kept out of :func:`_finish_llm_reply`, whose source is part of
+    :func:`parse_component_digest`: asking again changes no stored claim, so it
+    must not select every snapshot for re-extraction.
+    """
+    floor = get_config().extraction.empty_reply_recheck_min_chars
+    return (
+        floor > 0
+        and planned.source_chars >= floor
+        and reply.shape == "complete"
+        and not reply.candidates
+    )
+
+
+def _recheck_call(planned: _PlannedLLMCall) -> _PlannedLLMCall:
+    """The second ask for a doubtful empty reply: the same prompt, no reply schema.
+
+    Schema-constrained decoding is the measured cause: one model returned
+    ``[]`` for 7 of 60 articles with the schema enforced and for none without
+    it. The prompt states the same JSON contract, so the parser needs no schema.
+    """
+    return replace(
+        planned,
+        response_schema=None,
+        max_tokens=max(planned.max_tokens, get_config().extraction.retry_max_tokens),
+    )
+
+
+async def _recheck_empty_reply(
+    planned: _PlannedLLMCall, images: list[VisionImage] | None
+) -> _FinishedReply | RequestFailure:
+    """Ask once more after a doubtful empty reply; a failure kind when no text came back."""
+    from particles.llm import (
+        AccountLevelLLMError,
+        CompletionRefused,
+        EmptyCompletionError,
+        RequestFailure,
+        is_account_level_failure,
+    )
+
+    again = _recheck_call(planned)
+    try:
+        raw, provider_model = await complete_extraction(
+            again.request.prompt,
+            max_tokens=again.max_tokens,
+            system=again.request.system,
+            images=images,
+            response_schema=None,
+            cache_prefix=again.request.cache_prefix,
+        )
+    except Exception as exc:
+        if is_account_level_failure(exc):
+            log.error("Extraction unavailable (account-level): %s", exc)
+            raise AccountLevelLLMError(exc) from exc
+        log.warning("Second ask after an empty claim list failed: %s", exc)
+        if isinstance(exc, CompletionRefused):
+            return RequestFailure.REFUSED
+        if isinstance(exc, EmptyCompletionError):
+            return RequestFailure.EMPTY
+        return RequestFailure.UNAVAILABLE
+    return _finish_llm_reply(raw, provider_model, images)
+
+
+def _settle_recheck(
+    first: _FinishedReply, second: _FinishedReply | RequestFailure, planned: _PlannedLLMCall
+) -> tuple[list[CandidateParticle], list[str], bool]:
+    """Choose between a doubtful empty reply and its second ask, and disclose the choice.
+
+    Claims from the second ask win. When the model answered it without any, or
+    declined it, the empty list stands as a complete reading: a text can hold no
+    claims, and handing the snapshot back PENDING would send it again on every
+    run. When the second ask was never answered (a network error, an expired
+    batch) the doubt is unresolved, so the reply is a transient failure.
+    """
+    from particles.llm import RequestFailure
+
+    if isinstance(second, _FinishedReply) and second.candidates:
+        log.warning(
+            "Extraction reply listed no claims for %d characters; the second ask, "
+            "without a reply schema, found %d",
+            planned.source_chars,
+            len(second.candidates),
+        )
+        candidates, notes, transient = _settle_reply(second, None, retried=True)
+        return (
+            candidates,
+            ["EMPTY_REPLY_RECOVERED: the first reply listed no claims", *notes],
+            transient,
+        )
+    _record_reply(first.shape, retried=True)
+    if second is RequestFailure.UNAVAILABLE:
+        note = (
+            f"API error: no claims listed for {planned.source_chars} characters, "
+            "and the second ask was not answered"
+        )
+        return [], [*first.notes, note], True
+    if second is RequestFailure.REFUSED:
+        outcome = "the second ask was declined"
+    elif isinstance(second, RequestFailure):
+        outcome = "the second ask carried no text"
+    elif second.shape == "complete":
+        outcome = "so did the second ask"
+    else:
+        outcome = f"the second ask was {second.shape}"
+    log.warning(
+        "Extraction reply listed no claims for %d characters, and %s; recording the "
+        "text as read with no claims",
+        planned.source_chars,
+        outcome,
+    )
+    note = f"EMPTY_REPLY: no claims listed for {planned.source_chars} characters; {outcome}"
+    return [], [*first.notes, note], first.transient
+
+
 async def complete_extraction(prompt: str, **kwargs: Any) -> tuple[str, str]:
     """One ``extraction`` completion with its pairing, waiting out a rate limit.
 
@@ -2858,6 +2955,8 @@ async def _call_llm(
     else:
         first = _finish_llm_reply(raw, provider_model, images)
         first_error = None
+        if _is_doubtful_empty(first, planned):
+            return _settle_recheck(first, await _recheck_empty_reply(planned, images), planned)
         if first.shape == "complete":
             record_answered()
             return first.candidates, first.notes, first.transient
@@ -2895,6 +2994,8 @@ async def _call_llm(
     if first is not None and len(first.candidates) > len(second.candidates):
         # The retry did worse (a fresh sample can): keep what the first kept.
         return _settle_reply(first, None, retried=True)
+    if _is_doubtful_empty(second, planned):
+        return _settle_recheck(second, await _recheck_empty_reply(planned, images), planned)
     return _settle_reply(second, None, retried=True)
 
 
@@ -2976,6 +3077,10 @@ async def _pooled_extract(
     expired, cancelled) is not retried: it is no budget problem, and a batch
     that outlived ``llm.batch.max_wait_seconds`` would only outlive it again.
     The snapshot goes back to PENDING for a later run, as before.
+
+    A whole reply that lists no claims for a substantial text is asked again
+    once without the reply schema, as the sequential path does, in a pooled
+    group of its own (a group's schema is uniform).
     """
     from particles.llm import RequestFailure
 
@@ -3020,9 +3125,38 @@ async def _pooled_extract(
     else:
         retry_at = []
 
+    # After the budget wave, never beside it: the pool counts parked groups
+    # against participants, so one participant parking two would dispatch early.
+    # A budget retry can come back with the empty list too, unless its first
+    # reply kept claims, which then win.
+    doubted: dict[int, _FinishedReply] = {}
+    for i, head in enumerate(firsts):
+        if head is not None and head.candidates:
+            continue
+        latest = seconds.get(i, head)
+        if latest is not None and _is_doubtful_empty(latest, planned[i]):
+            doubted[i] = latest
+    recheck_at = list(doubted)
+    rechecked: dict[int, _FinishedReply | RequestFailure] = {}
+    if recheck_at:
+        kinds: list[RequestFailure | None] = []
+        recheck_results, recheck_pairing = await _pooled_group_complete(
+            pool, [_recheck_call(planned[i]) for i in recheck_at], failures_out=kinds
+        )
+        for n, (i, raw) in enumerate(zip(recheck_at, recheck_results, strict=True)):
+            if raw is not None:
+                rechecked[i] = _finish_llm_reply(raw, recheck_pairing, None)
+            else:
+                # An unexplained None reads as unavailable, as in the first wave.
+                kind = kinds[n] if n < len(kinds) else None
+                rechecked[i] = kind or RequestFailure.UNAVAILABLE
+
     settled: list[tuple[list[CandidateParticle], list[str], bool]] = []
     retried = set(retry_at)
     for i, head in enumerate(firsts):
+        if i in doubted:
+            settled.append(_settle_recheck(doubted[i], rechecked[i], planned[i]))
+            continue
         if i not in retried:
             if head is None and i < len(failures) and failures[i] is RequestFailure.REFUSED:
                 record_refusal(provider_model, None)
@@ -3107,11 +3241,22 @@ def _page_is_visual(
         return False
 
 
+def _open_pdf(content: bytes) -> tuple[PdfReader, int]:
+    """A reader over ``content`` and its page count, which walks the page tree."""
+    import io
+
+    from pypdf import PdfReader
+
+    reader = PdfReader(io.BytesIO(content))
+    return reader, len(reader.pages)
+
+
 def content_to_text(content: bytes) -> str:
     """Convert raw bytes to plain text.
 
     PDF → pypdf page concatenation (single-pass; paged path is in _extract_pdf_paged).
-    HTML → Markdown via html2text (preserves headings/lists, strips tags/links).
+    HTML → Markdown, bounded by the input's size
+    (:func:`~particles.extraction.convert.html_to_markdown`).
     Other → UTF-8 decode.
     """
     if content.startswith(b"%PDF"):
@@ -3126,8 +3271,9 @@ def content_to_text(content: bytes) -> str:
         # Security: cap page count and per-page extracted text so a hostile
         # PDF can't force unbounded memory in the single-pass path.
         pages: list[str] = []
+        started = time.monotonic()
         for idx, page in enumerate(reader.pages):
-            if idx >= max_pages:
+            if idx >= max_pages or time.monotonic() - started > cfg.max_pdf_seconds:
                 break
             text = page.extract_text() or ""
             if len(text) > max_page_chars:
@@ -3135,13 +3281,7 @@ def content_to_text(content: bytes) -> str:
             pages.append(text)
         return "\n\n".join(pages)
     if _is_html(content):
-        import html2text as _h2t
-
-        h = _h2t.HTML2Text()
-        h.ignore_links = True
-        h.ignore_images = True
-        h.body_width = 0
-        return h.handle(content.decode("utf-8", errors="replace"))
+        return html_to_markdown(content.decode("utf-8", errors="replace"))
     return content.decode("utf-8", errors="replace")
 
 
@@ -3621,8 +3761,9 @@ def _parse_extraction_reply(
         modality = AssertionModality.FALSIFIABLE
         if modality_enabled:
             try:
-                modality = AssertionModality(
-                    str(item.get("assertion_modality", "FALSIFIABLE")).strip().upper()
+                modality = decode_known(
+                    AssertionModality,
+                    str(item.get("assertion_modality", "FALSIFIABLE")).strip().upper(),
                 )
             except ValueError:
                 notes.append(f"Item {i} has invalid assertion_modality; defaulted to FALSIFIABLE")

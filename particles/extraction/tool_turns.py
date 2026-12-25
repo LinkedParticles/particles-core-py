@@ -40,7 +40,8 @@ _TOOL_LINE = re.compile(
 )
 
 #: The distiller's one-line tool-call summary, ``[tool: name — detail]``.
-_TOOL_BRACKET = re.compile(r"^(?P<indent>[ \t]*)\[tool:\s*(?P<body>.*?)\]\s*$", re.IGNORECASE)
+#: A quoted one carries the distiller's escaping backslash and is relabelled the same.
+_TOOL_BRACKET = re.compile(r"^\\*(?P<indent>[ \t]*)\[tool:\s*(?P<body>.*?)\]\s*$", re.IGNORECASE)
 
 #: The label a tool turn is rewritten to. Names what the content *is* — the
 #: wording the rule below refers to.

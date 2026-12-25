@@ -23,6 +23,7 @@ import re
 from dataclasses import dataclass
 
 from particles.core.modality import classifier_identity
+from particles.core.open_enum import decode_known
 from particles.core.schema import AssertionModality
 from particles.extraction import general, journal
 from particles.llm.breaker import PROBE_MAX_TOKENS
@@ -120,7 +121,7 @@ def parse_modality_reply(raw: str) -> AssertionModality | None:
     if not isinstance(value, str):
         return None
     try:
-        return AssertionModality(value.strip().upper())
+        return decode_known(AssertionModality, value.strip().upper())
     except ValueError:
         return None
 

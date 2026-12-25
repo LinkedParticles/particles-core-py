@@ -19,7 +19,8 @@ only once the recorded spend has already reached the budget.
 :func:`admit_round` is the second decision here: which snapshots one
 round of pass 1 reads under ``consolidation.extract_budget_usd``, at each
 snapshot's worst case until tonight's rounds have measured its class, then at
-its estimate scaled by that class's measured factor.
+its estimate scaled by that class's measured factor. A round reads one queue
+class as well, and a hold keeps a share of it for a later class.
 """
 
 from __future__ import annotations
@@ -88,6 +89,23 @@ class RoundCandidate:
     estimate_usd: float | None
     #: Every planned call at its full output budget, input projected; ``None`` unpriced.
     worst_case_usd: float | None
+    #: Pass 1's queue class: a round reads one queue class and one
+    #: rate class. Empty for a caller that has none, which groups by ``klass`` alone.
+    queue_class: str = ""
+
+
+@dataclass(frozen=True)
+class RoundHold:
+    """What one queue class may not take of a round (the backlog floor).
+
+    ``usd`` is taken off what is left before the class's group is admitted;
+    ``max_slots`` caps how many of the class the round may admit; ``excluded``
+    keeps the class out of this round altogether (the reserved last round).
+    """
+
+    usd: float = 0.0
+    max_slots: int | None = None
+    excluded: bool = False
 
 
 @dataclass(frozen=True)
@@ -119,6 +137,8 @@ class RoundAdmission:
 
     admitted: tuple[str, ...] = ()
     klass: str | None = None
+    #: The round's queue class; empty when the candidates carry none.
+    queue_class: str = ""
     #: True when the round is charged worst cases (the class has no factor yet).
     bounded: bool = True
     factor: float | None = None
@@ -141,13 +161,20 @@ def admit_round(
     limit_usd: float,
     rates: Mapping[str, ClassRate],
     slots: int,
+    holds: Mapping[str, RoundHold] | None = None,
 ) -> RoundAdmission:
     """The snapshots one round reads under pass 1's nightly budget.
 
     Pure: the shell gathers the candidates (in queue order, one per entry),
     the remaining budget and tonight's measured rates, and applies the answer.
 
-    A round reads one class, the class of the first candidate that fits. A
+    A round reads one group, a queue class and a rate class together:
+    the groups are tried in the order their first candidate appears, and
+    the first that admits anything is the round. The factor is looked up by
+    rate class alone, so one queue class's measurement calibrates another's
+    round of the same source type. A queue class with a hold is admitted
+    against what is left less the hold, at most its hold's slots, or not at
+    all when the hold excludes it. A
     class with no factor yet is **bounded**: each snapshot is charged its worst
     case and the round may take all of ``remaining_usd``. A class with a
     factor is **calibrated**: each snapshot is charged ``factor × estimate``
@@ -164,6 +191,7 @@ def admit_round(
         limit_usd: tonight's whole limit.
         rates: tonight's measurements per class.
         slots: snapshots the run's ceiling still allows.
+        holds: per queue class, what that class may not take of this round.
 
     Returns:
         The admission; empty when nothing fits or no slot is left.
@@ -176,18 +204,24 @@ def admit_round(
     fits = [c for c in candidates if c.snapshot_id not in too_large]
     if slots <= 0 or remaining_usd <= 0:
         return RoundAdmission(too_large=too_large)
-    for klass in dict.fromkeys(c.klass for c in fits):
+    for queue_class, klass in dict.fromkeys((c.queue_class, c.klass) for c in fits):
+        hold = (holds or {}).get(queue_class, RoundHold())
+        group_left = remaining_usd - hold.usd
+        group_slots = slots if hold.max_slots is None else min(slots, hold.max_slots)
+        if hold.excluded or group_left <= _EPSILON or group_slots <= 0:
+            continue
         admission = _admit_class(
-            [c for c in fits if c.klass == klass],
+            [c for c in fits if (c.queue_class, c.klass) == (queue_class, klass)],
             klass=klass,
-            remaining_usd=remaining_usd,
+            remaining_usd=group_left,
             factor=rates.get(klass, ClassRate()).factor(),
-            slots=slots,
+            slots=group_slots,
         )
         if admission.admitted:
             return RoundAdmission(
                 admitted=admission.admitted,
                 klass=admission.klass,
+                queue_class=queue_class,
                 bounded=admission.bounded,
                 factor=admission.factor,
                 charged_usd=admission.charged_usd,

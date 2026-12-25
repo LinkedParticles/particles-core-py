@@ -137,6 +137,12 @@ SCOPE_ORDER: tuple[str, ...] = ("particle", "subject", "url_pattern", "source_ty
 #: Enum declaration order, used to break a tie among non-adjudicable readings.
 _MODALITY_ORDER: dict[AssertionModality, int] = {m: i for i, m in enumerate(AssertionModality)}
 
+
+def _modality_order(modality: AssertionModality) -> int:
+    """A modality's tie-break rank; a modality this SDK does not know ranks last."""
+    return _MODALITY_ORDER.get(modality, len(_MODALITY_ORDER))
+
+
 #: The basis of a reading taken from the stored value with no rule applied.
 BASIS_STORED = "stored"
 #: The basis of a reading pinned by an operator verdict.
@@ -212,7 +218,7 @@ def _lens_reading(rules: Sequence[LensModalityRule]) -> LensModalityRule:
                 at_scope,
                 key=lambda r: (
                     r.rule.modality == AssertionModality.FALSIFIABLE,
-                    _MODALITY_ORDER[r.rule.modality],
+                    _modality_order(r.rule.modality),
                 ),
             )
     raise ValueError("a lens reading needs at least one matching rule")  # pragma: no cover
@@ -242,7 +248,7 @@ def effective_modality(facts: ModalityFacts, rules: Iterable[LensModalityRule]) 
     readings = [_lens_reading(lens_rules) for lens_rules in by_lens.values()]
     withheld = [r for r in readings if r.rule.modality != AssertionModality.FALSIFIABLE]
     if withheld:
-        decider = min(withheld, key=lambda r: (_MODALITY_ORDER[r.rule.modality], r.lens))
+        decider = min(withheld, key=lambda r: (_modality_order(r.rule.modality), r.lens))
     else:
         decider = min(readings, key=lambda r: r.lens)
     return ModalityReading(decider.rule.modality, lens_basis(decider.lens))

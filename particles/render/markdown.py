@@ -31,8 +31,8 @@ import json
 import logging
 import os
 import re
+import secrets
 import stat
-import tempfile
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
@@ -296,7 +296,8 @@ def sanitize_filename(name: str) -> str:
     two long names that share a prefix stay distinct (security review
     2026-10-28-2, AA29, AA34).
     """
-    cleaned = _INVALID_FS_CHARS.sub("-", without_format_chars(name))
+    # A backtick in a link to the file would open a code span (RC17).
+    cleaned = _INVALID_FS_CHARS.sub("-", without_format_chars(name).replace("`", "'"))
     cleaned = _WHITESPACE_RUN.sub(" ", cleaned).strip()
     cleaned = cleaned.replace("..", "-").lstrip(".")
     if cleaned.split(".", 1)[0].upper() in _RESERVED_NAMES:
@@ -387,8 +388,12 @@ def subject_slug(canonical_name: str) -> str:
 
 
 def _class_qualifier(subject: Subject) -> str:
-    """Tier 1: the subject's ontology class, namespace prefix stripped."""
-    if not subject.subject_class:
+    """Tier 1: the subject's ontology class, namespace prefix stripped.
+
+    A Wikidata class (``wd:Q5``) is an opaque item id, never a
+    readable qualifier, so it falls through to the description tier.
+    """
+    if not subject.subject_class or subject.subject_class.startswith("wd:"):
         return ""
     return subject.subject_class.split(":", 1)[-1].strip()
 
@@ -619,29 +624,35 @@ def atomic_write_text(path: Path, content: str, encoding: str = "utf-8") -> None
     cannot cross a filesystem boundary and become a copy.
 
     The hidden tempfile keeps sync daemons from indexing it before the
-    rename. It is created by :func:`tempfile.mkstemp`, so its name is
+    rename. Its name carries 64 random bits, so it is
     unpredictable and it is opened ``O_CREAT | O_EXCL``: a symlink planted
     at a guessable sibling name can neither redirect the write nor be
     renamed onto the target (security review D35). The file takes the
-    target's permission bits when the target exists, else ``0o644``. The
-    target directory is created if missing.
+    target's permission bits when the target exists, else ``0o644`` less the
+    process umask, so a private umask keeps a new file private. The
+    target directory is created if missing. A link at ``path`` itself is
+    replaced by the file, never written through.
     """
+    atomic_write_bytes(path, content.encode(encoding))
+
+
+def atomic_write_bytes(path: Path, content: bytes) -> None:
+    """:func:`atomic_write_text` for content that is already bytes."""
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         existing = path.lstat()
     except FileNotFoundError:
         existing = None
-    mode = (
-        stat.S_IMODE(existing.st_mode)
-        if existing is not None and stat.S_ISREG(existing.st_mode)
-        else 0o644
-    )
-    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
-    tmp = Path(name)
+    tmp = path.with_name(f".{path.name[:100]}.{secrets.token_hex(8)}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    # Windows opens a descriptor in text mode without this, and would write CRLF.
+    flags |= getattr(os, "O_BINARY", 0)
+    fd = os.open(tmp, flags, 0o644)
     try:
-        with os.fdopen(fd, "w", encoding=encoding) as fh:
+        with os.fdopen(fd, "wb") as fh:
             fh.write(content)
-        os.chmod(tmp, mode)
+        if existing is not None and stat.S_ISREG(existing.st_mode):
+            os.chmod(tmp, stat.S_IMODE(existing.st_mode))
         os.replace(tmp, path)
     except BaseException:
         # Best-effort cleanup of the tempfile if anything between
@@ -764,10 +775,17 @@ class MarkdownExportLedger:
     is pruned only when ``legacy_marker`` recognises the file. A manifest
     planted in a shared or cloned vault therefore cannot make the user's own
     notes prunable, and a note the user edited after an export is kept
-    (security review D34). :meth:`claim`
+    (security review D34). :meth:`write` asks the same question before it
+    overwrites: a file it does not own, or an owned one whose bytes are no
+    longer what it recorded, is skipped and reported ``False`` unless
+    ``force``. :meth:`claim`
     refuses a target that holds files it does not own and has never been
-    exported to, unless ``force``. :meth:`write` never overwrites a file it
-    does not own unless ``force``; it skips it and reports ``False``.
+    exported to, unless ``force``.
+
+    Nothing is written through a link found in the target: a note and the
+    manifest replace a link at their path, the journal is opened without
+    following one, and a ``scope`` or a note that resolves outside ``root`` is
+    refused (security review 2026-12-23-1, completeness critic).
     """
 
     def __init__(
@@ -779,7 +797,7 @@ class MarkdownExportLedger:
         recursive: bool,
         force: bool,
         owned: set[Path],
-        recorded: Mapping[Path, str | None] | None = None,
+        recorded: Mapping[Path, set[str]] | None = None,
         legacy_marker: Callable[[str], bool] | None = None,
     ) -> None:
         self.root = root
@@ -788,7 +806,10 @@ class MarkdownExportLedger:
         self.recursive = recursive
         self.force = force
         self.owned = owned
-        self.recorded: dict[Path, str | None] = dict(recorded or {})
+        # Every digest an export recorded for a path. An interrupted run can
+        # leave either the bytes it was replacing or the ones it wrote; an
+        # empty set is an entry from before digests were recorded.
+        self.recorded: dict[Path, set[str]] = dict(recorded or {})
         self.legacy_marker = legacy_marker
         self.written: set[Path] = set()
         self.written_hashes: dict[Path, str] = {}
@@ -813,13 +834,18 @@ class MarkdownExportLedger:
         files it does not own, and ``force`` is false. Writes nothing.
         """
         scope = scope if scope is not None else root
+        if not is_within_directory(root, scope):
+            raise ExportTargetNotOwnedError(
+                f"{scope} is a link that leads outside {root}, so the {exporter} export "
+                f"would write there. Replace it with a directory, or export to the "
+                f"directory it names."
+            )
         manifest = _read_export_manifest(root, exporter)
         journal = _read_export_journal(root)
-        recorded = {
-            p: digest
-            for p, digest in {**(manifest or {}), **journal}.items()
-            if _ownable(scope, p, recursive)
-        }
+        recorded: dict[Path, set[str]] = {}
+        for p, digest in [*(manifest or {}).items(), *journal]:
+            if _ownable(scope, p, recursive):
+                recorded.setdefault(p, set()).update({digest} if digest else ())
         owned = set(recorded)
         present = _markdown_files(scope, recursive)
         if manifest is None and legacy_marker is not None:
@@ -853,20 +879,25 @@ class MarkdownExportLedger:
         )
 
     def write(self, path: Path, content: str) -> bool:
-        """Write ``path`` atomically unless it is a file this exporter does not own.
+        """Write ``path`` atomically unless it holds what this exporter did not write.
 
-        Returns ``False``, and writes nothing, for an existing file that is
-        neither owned nor written earlier this run, unless ``force``.
+        Returns ``False``, and writes nothing, for a path outside the export
+        root and, unless ``force``, for an existing file this run did not write
+        that is not owned or was changed since it was exported.
         """
         resolved = path.resolve()
-        if (
-            not self.force
-            and resolved.exists()
-            and resolved not in self.owned
-            and resolved not in self.written
+        if not is_within_directory(self.root, path) or not (
+            self.force
+            or not resolved.exists()
+            or resolved in self.written
+            or (
+                resolved in self.owned
+                and (self._still_as_written(resolved) or _holds(resolved, content))
+            )
         ):
             self.skipped.append(resolved)
             return False
+        self.record(path, content)
         try:
             atomic_write_text(path, content)
         except OSError as exc:
@@ -876,12 +907,28 @@ class MarkdownExportLedger:
             log.warning("could not write %s: %s", path.name, exc.strerror or type(exc).__name__)
             self.skipped.append(resolved)
             return False
-        digest = _content_digest(content.encode("utf-8"))
-        if self.written_hashes.get(resolved) != digest:
-            _append_export_journal(self.root, resolved, digest)
         self.written.add(resolved)
-        self.written_hashes[resolved] = digest
+        self.written_hashes[resolved] = _content_digest(content.encode("utf-8"))
         return True
+
+    def unchanged(self) -> set[Path]:
+        """The owned files that still hold what this exporter wrote."""
+        return {p for p in self.owned if self._still_as_written(p)}
+
+    def record(self, path: Path, content: str) -> None:
+        """Journal that this export is about to write ``content`` at ``path``.
+
+        Before the write, never after it: a run stopped between the two then
+        leaves bytes a recorded digest names, not a note that looks edited by
+        the user and is skipped from then on. The stale-link pass, which edits
+        a note's frontmatter in place, records through this too.
+        """
+        resolved = path.resolve()
+        digest = _content_digest(content.encode("utf-8"))
+        known = self.recorded.setdefault(resolved, set())
+        if digest not in known:
+            _append_export_journal(self.root, resolved, digest)
+            known.add(digest)
 
     def _still_as_written(self, path: Path) -> bool:
         """Whether ``path`` holds what this exporter recorded writing there."""
@@ -889,9 +936,9 @@ class MarkdownExportLedger:
             data = path.read_bytes()
         except OSError:
             return False
-        digest = self.recorded.get(path)
-        if digest is not None:
-            return _content_digest(data) == digest
+        digests = self.recorded.get(path)
+        if digests:
+            return _content_digest(data) in digests
         if self.legacy_marker is None:
             return False
         try:
@@ -931,6 +978,13 @@ def _ownable(scope: Path, path: Path, recursive: bool) -> bool:
     return recursive or path.parent == scope.resolve()
 
 
+def _holds(path: Path, content: str) -> bool:
+    try:
+        return path.read_bytes() == content.encode("utf-8")
+    except OSError:
+        return False
+
+
 def _content_digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -958,26 +1012,45 @@ def _read_export_manifest(root: Path, exporter: str) -> dict[Path, str | None] |
     return None
 
 
-def _read_export_journal(root: Path) -> dict[Path, str | None]:
-    """``resolved path -> SHA-256`` for each file an interrupted run wrote; the
-    last line for a path wins. A line from before hashes were journalled
-    records ``None``."""
+def _read_export_journal(root: Path) -> list[tuple[Path, str | None]]:
+    """``(resolved path, SHA-256)`` for each write an interrupted run began. A
+    line from before hashes were journalled records ``None``. A link at the
+    journal's name is no journal of ours."""
+    if not _is_own_journal(root / EXPORT_JOURNAL_NAME):
+        return []
     try:
         lines = (root / EXPORT_JOURNAL_NAME).read_text(encoding="utf-8").splitlines()
     except OSError:
-        return {}
-    out: dict[Path, str | None] = {}
+        return []
+    out: list[tuple[Path, str | None]] = []
     for line in lines:
         if not line.strip():
             continue
         rel, _, digest = line.partition("\t")
-        out[(root / rel).resolve()] = digest or None
+        out.append(((root / rel).resolve(), digest or None))
     return out
 
 
+def _is_own_journal(journal: Path) -> bool:
+    """Whether ``journal`` is a regular file with one name, as an export makes it.
+
+    A symlink, a hard link to another file or a FIFO is something else's.
+    """
+    try:
+        found = journal.lstat()
+    except OSError:
+        return False
+    return stat.S_ISREG(found.st_mode) and found.st_nlink == 1
+
+
 def _append_export_journal(root: Path, path: Path, digest: str) -> None:
+    """Append one line to the journal, never through a link planted at its name."""
     rel = path.relative_to(root.resolve()).as_posix()
-    with (root / EXPORT_JOURNAL_NAME).open("a", encoding="utf-8") as fh:
+    journal = root / EXPORT_JOURNAL_NAME
+    if not _is_own_journal(journal):
+        journal.unlink(missing_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    with os.fdopen(os.open(journal, flags, 0o644), "a", encoding="utf-8") as fh:
         fh.write(f"{rel}\t{digest}\n")
 
 
@@ -1386,9 +1459,13 @@ class RetirementSource:
     restore: str
 
 
-def _quoted_claim(text: str, limit: int = 140) -> str:
-    # A quotation mark inside the claim is escaped, so a claim cannot close
-    # its own quotes and pass text off as the line's.
+def quoted_claim(text: str, limit: int = 140) -> str:
+    """A stored claim in quotation marks, on one line it cannot leave.
+
+    A quotation mark inside the claim is escaped, so a claim cannot close its
+    own quotes and pass text off as the line's. Every section delivered at
+    session start quotes a claim through here.
+    """
     flat = _inert_line(text).replace('"', '\\"')
     return f'"{flat if len(flat) <= limit else flat[: limit - 1] + "…"}"'
 
@@ -1416,7 +1493,7 @@ def render_retirement_notice(
         # is escaped like the claims beside it: no line, markup or format
         # character of its own, and no forged `` · restore:`` tail.
         label = _inert_line(src.label)
-        example = f"{_quoted_claim(src.example_retired)} → {_quoted_claim(src.example_replacement)}"
+        example = f"{quoted_claim(src.example_retired)} → {quoted_claim(src.example_replacement)}"
         if src.count == 1:
             lines.append(f"- {label} ({src.date}) retired 1: {example} · restore: {src.restore}")
         else:

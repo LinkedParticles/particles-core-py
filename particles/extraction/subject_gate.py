@@ -33,11 +33,22 @@ from particles.core import conflict_resolution as _conflict_resolution
 from particles.core import contradiction_disclosure as _contradiction_disclosure
 from particles.core import observer_scope as _observer_scope
 from particles.core import reanchor as _reanchor
+from particles.core import record_id as _record_id
 from particles.core import schema as _schema
 from particles.core import status as _status
 from particles.core.schema import AssertionModality, ParticleType, RelationType
 from particles.core.scoring import confidence as _confidence
 from particles.core.status import Status, StatusReason
+from particles.core.work_fold import (
+    DEFAULT_BRANCH_PREFIXES,
+    WorkId,
+    WorkKind,
+    WorkPlacement,
+    WorkRepository,
+    is_suppressible,
+    parse_work_id,
+    place_work_id,
+)
 from particles.extraction.components import component_digest
 from particles.extraction.scope import SCOPE_DOCUMENT_META
 
@@ -53,6 +64,10 @@ if TYPE_CHECKING:
 #: dispositions and was suppressed. The key carries the registered
 #: ``extraction:`` namespace prefix (and §5).
 GATED_SUBJECTS_KEY = "extraction:gated_subjects"
+
+#: The gate class of a name that is a particle or corpus-entry id. Never
+#: qualified and never in ``dispositions``: such a name is always suppressed.
+RECORD_ID = "record_id"
 
 #: The two things the gate may do with a classified name.
 SUPPRESS = "suppress"
@@ -147,6 +162,7 @@ def gate_digest(
     cli_binaries: Sequence[str],
     allowlist: Sequence[str],
     dispositions: Mapping[str, str] | None,
+    branch_prefixes: Sequence[str] = DEFAULT_BRANCH_PREFIXES,
 ) -> str:
     """The component digest of the gate as configured.
 
@@ -164,9 +180,17 @@ def gate_digest(
         _FILE_EXT_RE.pattern,
         _SNAKE_CASE_RE.pattern,
         _CLI_TAIL_RE.pattern,
+        *_record_id.RULE_TEXTS,
         "cli_binaries=" + ",".join(cli_binaries),
         "allowlist=" + ",".join(sorted(allowlist)),
         "dispositions=" + ",".join(f"{k}:{v}" for k, v in sorted((dispositions or {}).items())),
+        # the work-identifier reading. The default prefixes leave the
+        # digest of a gate configured before it unchanged.
+        *(
+            []
+            if tuple(branch_prefixes) == DEFAULT_BRANCH_PREFIXES
+            else ["branch_prefixes=" + ",".join(branch_prefixes)]
+        ),
     )
 
 
@@ -192,12 +216,23 @@ def classify_non_entity(
     """Return the matched non-entity token-class name, or ``None`` if ``name``
     may be a real-world entity. Pure: no store, no I/O, no LLM.
 
-    Classes (precision-first): ``self_vocabulary``, ``version_number``,
-    ``reference_code``, ``filename``, ``cli_command``, ``snake_case``. An
-    ``allowlist`` entry always returns ``None`` (operator override).
+    Classes (precision-first): ``record_id``, ``self_vocabulary``,
+    ``version_number``, ``reference_code``, ``filename``, ``cli_command``,
+    ``snake_case``. An ``allowlist`` entry always returns ``None`` (operator
+    override).
+
+    ``record_id`` is a particle or corpus-entry id: a belief that mentions
+    another belief by id names a record, never an entity. It is always
+    suppressed, never qualified (:func:`is_qualifiable`), and the ``allowlist``
+    does not override it: the pipeline backstop and the resolver drop such a
+    name on every source, so the gate records it rather than pass it.
     """
     candidate = name.strip()
-    if not candidate or candidate in allowlist:
+    if not candidate:
+        return None
+    if _record_id.is_record_id_name(candidate):
+        return RECORD_ID
+    if candidate in allowlist:
         return None
     if candidate in _SELF_VOCABULARY:
         return "self_vocabulary"
@@ -250,7 +285,36 @@ def is_qualifiable(name: str, token_class: str) -> bool:
     (``uv run python scripts/cut_changelog.py``), which the precision check
     found attached as a subject; it stays suppressed.
     """
+    if token_class == RECORD_ID:
+        return False
     return not (token_class == "filename" and any(ch.isspace() for ch in name.strip()))
+
+
+def work_verdict(
+    work_id: WorkId,
+    dispositions: Mapping[str, str] | None,
+    repository: WorkRepository | None,
+    related: Sequence[str] = (),
+) -> tuple[str, WorkPlacement | None] | None:
+    """What the gate does with a work identifier (§3), or ``None``.
+
+    ``None`` leaves the name to the other classes, as before: the
+    class has no disposition, a commit or branch class is configured to
+    qualify (this record designs no commit identity), or a change or release
+    could not be placed (a bare ``#992`` in a namespace with no repository).
+    """
+    token_class = work_id.token_class
+    configured = (dispositions or {}).get(token_class)
+    if configured is None:
+        return None
+    if work_id.kind in (WorkKind.CHANGE, WorkKind.RELEASE):
+        if configured == SUPPRESS:
+            return SUPPRESS, None
+        placement = place_work_id(work_id, repository, related=related)
+        return (QUALIFY, placement) if isinstance(placement, WorkPlacement) else None
+    if configured != SUPPRESS or is_suppressible(work_id, repository) is not None:
+        return None
+    return SUPPRESS, None
 
 
 def gate_candidate_subjects(
@@ -260,6 +324,9 @@ def gate_candidate_subjects(
     allowlist: Sequence[str] = (),
     dispositions: Mapping[str, str] | None = None,
     namespace_key: str | None = None,
+    work_repository: WorkRepository | None = None,
+    related_repositories: Sequence[str] = (),
+    branch_prefixes: Sequence[str] = DEFAULT_BRANCH_PREFIXES,
 ) -> list[tuple[str, str]]:
     """Suppress or qualify non-entity names on ``candidate`` **in place**; return
     the suppressed ``(name, class)`` pairs (for logging).
@@ -279,11 +346,38 @@ def gate_candidate_subjects(
     Every classified name is also recorded on the candidate's ``properties``
     under :data:`GATED_SUBJECTS_KEY` with its disposition, so the stored
     particle keeps what the extractor named whatever the gate did with it.
+
+    A work identifier is read first: a pull request or release
+    placed at a repository is qualified with its placement in
+    ``candidate.work_refs``, and a commit, branch or task id is suppressed.
+    One :func:`work_verdict` leaves alone goes on to the other classes.
     """
     suppressed: list[tuple[str, str]] = []
     record: list[dict[str, str]] = []
     kept: list[str] = []
     for name in candidate.subjects:
+        work_id = (
+            None
+            if dispositions is None or name.strip() in allowlist
+            else parse_work_id(name, branch_prefixes=branch_prefixes)
+        )
+        verdict = (
+            None
+            if work_id is None
+            else work_verdict(work_id, dispositions, work_repository, related_repositories)
+        )
+        if work_id is not None and verdict is not None:
+            disposition, placement = verdict
+            record.append({"name": name, "class": work_id.token_class, "disposition": disposition})
+            if disposition == QUALIFY and placement is not None:
+                kept.append(name)
+                candidate.qualified_subjects[name] = work_id.token_class
+                candidate.work_refs[name] = placement
+                continue
+            suppressed.append((name, work_id.token_class))
+            candidate.subject_classes.pop(name, None)
+            candidate.external_refs.pop(name, None)
+            continue
         token_class = classify_non_entity(name, cli_binaries=cli_binaries, allowlist=allowlist)
         if token_class is None:
             kept.append(name)
@@ -309,3 +403,25 @@ def gate_candidate_subjects(
         properties[GATED_SUBJECTS_KEY] = record
         candidate.properties = properties
     return suppressed
+
+
+def strip_record_id_subjects(candidate: CandidateParticle) -> list[str]:
+    """Drop every subject name that is a record id from ``candidate``, in place.
+
+    The backstop the pipeline runs on every candidate whatever the gate's
+    configuration (disabled, or the source type exempt), since a particle or
+    corpus-entry id is never a Subject on any source. Drops the name from
+    ``subjects`` and the name-keyed maps together, as
+    :func:`gate_candidate_subjects` does, so the pipeline's positional zip stays
+    aligned. Returns the dropped names; the claim itself is always kept.
+    """
+    dropped = [n for n in candidate.subjects if _record_id.is_record_id_name(n)]
+    if not dropped:
+        return []
+    candidate.subjects = [n for n in candidate.subjects if n not in dropped]
+    for name in dropped:
+        candidate.subject_classes.pop(name, None)
+        candidate.external_refs.pop(name, None)
+        candidate.qualified_subjects.pop(name, None)
+        candidate.work_refs.pop(name, None)
+    return dropped

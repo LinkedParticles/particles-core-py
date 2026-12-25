@@ -83,26 +83,61 @@ class EgressRefused(Exception):
         )
 
 
-def normalize_host(host: str) -> str:
-    """Lower-case, strip IPv6 brackets and a trailing dot, IDNA-encode a name."""
-    value = host.strip().strip("[]").rstrip(".").lower()
-    if not value:
-        return value
-    try:
-        return str(ipaddress.ip_address(value.split("%", 1)[0]))
-    except ValueError:
-        pass
-    try:
-        return value.encode("idna").decode("ascii")
-    except UnicodeError:
-        return value
+def ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """The address ``host`` spells, without its zone, or ``None`` when it is a name.
 
-
-def _ip_or_none(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    The one reading of a host as an address: the policy, the loopback checks and
+    the resolver step all ask here, so none of them judges as an address what a
+    resolver would look up as a name. Only an IPv6 address has a zone
+    (``fe80::1%eth0``); ``192.0.2.1%x.example`` is a name, and an invalid one
+    (security review 2026-12-24-1, RE2).
+    """
     try:
-        return ipaddress.ip_address(host.strip("[]").split("%", 1)[0])
+        ip = ipaddress.ip_address(host.strip().removeprefix("[").removesuffix("]"))
     except ValueError:
         return None
+    return ipaddress.IPv6Address(int(ip)) if isinstance(ip, ipaddress.IPv6Address) else ip
+
+
+def ascii_host(host: str) -> str:
+    """``host`` as a request carries it: lower-case ASCII, an international name encoded.
+
+    ``httpx`` encodes a name by the 2008 rules, and that is what the ``Host``
+    header and the stored URL say. Python's resolver and TLS layer apply the
+    2003 rules to a name given to them in Unicode, which for some names is
+    another domain, so every step takes this form instead (security review
+    2026-12-24-1, RE3).
+
+    Raises:
+        ValueError: The name has no ASCII form, or holds a ``%`` and is no
+            IPv6 address with a zone.
+    """
+    value = host.strip().removeprefix("[").removesuffix("]").lower()
+    if ip_literal(value) is not None:
+        return value
+    if "%" in value:
+        raise ValueError(f"{host!r} is not a valid host name")
+    if value.isascii():
+        return value
+    # Branch-local: only an international name needs the encoder.
+    import httpx
+
+    try:
+        return httpx.URL(scheme="https", host=value).raw_host.decode("ascii")
+    except httpx.InvalidURL as exc:
+        raise ValueError(f"{host!r} is not a valid host name") from exc
+
+
+def normalize_host(host: str) -> str:
+    """The form a host is compared in: an address without its zone, or a name in ASCII."""
+    ip = ip_literal(host)
+    if ip is not None:
+        return str(ip)
+    value = host.strip().strip("[]").rstrip(".").lower()
+    try:
+        return ascii_host(value)
+    except ValueError:
+        return value
 
 
 @dataclass(frozen=True)
@@ -141,7 +176,7 @@ class EgressPolicy:
         if self.posture == "open":
             return True
         name = normalize_host(host)
-        ip = _ip_or_none(name)
+        ip = ip_literal(name)
         for entry in self.entries:
             if not entry.port_matches(port):
                 continue
@@ -159,7 +194,7 @@ class EgressPolicy:
         if self.posture == "open":
             return True
         name = normalize_host(host)
-        if _ip_or_none(name) is not None:
+        if ip_literal(name) is not None:
             return True
         return any(e.kind == "name" and e.value == name for e in self.entries)
 
@@ -171,7 +206,7 @@ class EgressPolicy:
             return
         with self._lock:
             for address in addresses:
-                ip = _ip_or_none(address)
+                ip = ip_literal(address)
                 if ip is not None:
                     self._admitted.setdefault(str(ip), set()).update(ports)
 
@@ -179,7 +214,7 @@ class EgressPolicy:
         """The backstop's connect check: a listed literal/CIDR, or an admitted address."""
         if self.allows(address, port):
             return True
-        ip = _ip_or_none(address)
+        ip = ip_literal(address)
         if ip is None:
             return False
         ports = self._admitted.get(str(ip))
@@ -196,7 +231,7 @@ def compile_policy(network: NetworkConfig) -> EgressPolicy:
             entries.append(_Entry("net", str(net), net, item.port))
             continue
         name = normalize_host(host)
-        if _ip_or_none(name) is not None:
+        if ip_literal(name) is not None:
             entries.append(_Entry("ip", name, None, item.port))
         else:
             entries.append(_Entry("name", name, None, item.port))
@@ -289,9 +324,19 @@ _WATCHED_EVENTS = _LOOKUP_EVENTS | _REVERSE_EVENTS | _SEND_EVENTS
 
 
 def _text(host: Any) -> str | None:
+    """The name the socket layer is given, as it will look it up.
+
+    CPython encodes a Unicode name by the 2003 rules on its way to the
+    resolver, whatever the caller meant, so that is the name judged here.
+    """
     if isinstance(host, bytes):
         return host.decode("ascii", "replace")
-    return host if isinstance(host, str) else None
+    if not isinstance(host, str) or host.isascii():
+        return host if isinstance(host, str) else None
+    try:
+        return host.encode("idna").decode("ascii")
+    except UnicodeError:
+        return host
 
 
 def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
@@ -317,7 +362,7 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
         # implies; any other is a query the posture never allowed.
         admitted = (
             policy.admits(name, None)
-            if _ip_or_none(name) is not None
+            if ip_literal(name) is not None
             else policy.allows_lookup(name)
         )
         if not admitted:
@@ -331,9 +376,9 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
     if not isinstance(address, tuple) or len(address) < 2:
         return
     purpose = "connection" if event == "socket.connect" else "datagram"
-    host, port = str(address[0]), address[1]
+    host, port = _text(address[0]) or str(address[0]), address[1]
     port = port if isinstance(port, int) else None
-    if _ip_or_none(host) is None:
+    if ip_literal(host) is None:
         if not policy.allows(host, port):
             raise EgressRefused(normalize_host(host), port, purpose, policy.posture)
         return
@@ -359,7 +404,7 @@ def _refuse_named_destination(sock: Any, address: Any, purpose: str) -> None:
     if not isinstance(address, tuple) or len(address) < 2:
         return
     host = _text(address[0])
-    if not host or _ip_or_none(host) is not None:
+    if not host or ip_literal(host) is not None:
         return
     port = address[1] if isinstance(address[1], int) else None
     if not policy.allows(host, port):
@@ -411,8 +456,7 @@ def _recording_getaddrinfo(host: Any, port: Any, *args: Any, **kwargs: Any) -> A
     result = _real_getaddrinfo(host, port, *args, **kwargs)
     policy = _backstop_policy
     if policy is not None and isinstance(host, str | bytes) and result:
-        name = host.decode("ascii", "replace") if isinstance(host, bytes) else host
-        policy.record_resolution(name, [str(info[4][0]) for info in result])
+        policy.record_resolution(_text(host) or "", [str(info[4][0]) for info in result])
     return result
 
 

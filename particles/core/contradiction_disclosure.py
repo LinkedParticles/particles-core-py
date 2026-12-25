@@ -30,6 +30,7 @@ from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import Any
 
+from particles.core.conflict_resolution import DECIDED_BY_KEY, SlotVerdict
 from particles.core.schema import (
     SCHEMA_VERSION,
     Confidence,
@@ -45,6 +46,17 @@ from particles.core.status import Status
 ORIGIN_KEY = "conflict:origin"
 #: The origin value of a record the nightly census opened.
 CENSUS_ORIGIN = "census"
+#: The origin value of a census record every pair of which is a change the
+#: update question settled, not a contradiction a second reading confirmed.
+CENSUS_UPDATE_ORIGIN = "census_update"
+#: On a census record holding a change: whether rung 2.5's gates would have
+#: admitted any of its update pairs, so the owner's rulings measure what
+#: retiring them would have done.
+ADMITTED_KEY = "conflict:admitted"
+#: The basis of a confirmed pair: a contradiction the second reading confirmed.
+BASIS_CONTRADICTION = "contradiction"
+#: The basis of a census change the update question settled.
+BASIS_UPDATE = "update"
 #: ``{"a": [ids], "b": [ids]}``: every member, by side.
 SIDES_KEY = "conflict:sides"
 #: ``{member id: [corpus entry ids]}``: the SOURCE entries that stated each
@@ -99,19 +111,38 @@ class ConfirmedPair:
     #: or :data:`READING_OBSERVED`). A pair whose instruction has since changed is
     #: read again before its record is trusted.
     reading: str = READING_STANDING
+    #: :data:`BASIS_CONTRADICTION`, or :data:`BASIS_UPDATE` for a pair the
+    #: second reading rejected and the update question settled as a change.
+    #: An update pair is never re-read by the second reading.
+    basis: str = BASIS_CONTRADICTION
+    #: On an update pair: the update rung that settled it (``name@version``).
+    decided_by: str | None = None
+    #: On an update pair: whether rung 2.5's gates would have admitted it.
+    admitted: bool = False
 
     @property
     def key(self) -> frozenset[str]:
         return frozenset((self.a, self.b))
 
+    @property
+    def is_update(self) -> bool:
+        return self.basis == BASIS_UPDATE
+
     def to_payload(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "a": self.a,
             "b": self.b,
             "same_source": self.same_source,
             "reason": self.reason,
             "reading": self.reading,
         }
+        if self.is_update:
+            payload |= {
+                "basis": self.basis,
+                "decided_by": self.decided_by,
+                "admitted": self.admitted,
+            }
+        return payload
 
     @classmethod
     def from_payload(cls, raw: Mapping[str, Any]) -> ConfirmedPair | None:
@@ -124,6 +155,9 @@ class ConfirmedPair:
             same_source=bool(raw.get("same_source", False)),
             reason=str(raw.get("reason") or ""),
             reading=str(raw.get("reading") or READING_STANDING),
+            basis=str(raw.get("basis") or BASIS_CONTRADICTION),
+            decided_by=str(raw["decided_by"]) if raw.get("decided_by") else None,
+            admitted=bool(raw.get("admitted", False)),
         )
 
 
@@ -149,8 +183,16 @@ class Sides:
 
 
 def is_census_record(particle: Particle) -> bool:
-    """Whether ``particle`` is an INCONSISTENCY record the nightly census opened."""
-    return bool(particle.properties and particle.properties.get(ORIGIN_KEY) == CENSUS_ORIGIN)
+    """Whether ``particle`` is an INCONSISTENCY record the nightly census opened.
+
+    Either origin: a contradiction a second reading confirmed, or a change the
+    update question settled. Both are opened, regrouped and
+    lapsed by pass 3b alike.
+    """
+    return bool(
+        particle.properties
+        and particle.properties.get(ORIGIN_KEY) in (CENSUS_ORIGIN, CENSUS_UPDATE_ORIGIN)
+    )
 
 
 def census_sides(record: Particle) -> Sides | None:
@@ -253,12 +295,25 @@ def build_census_record(
             parts.append(f"{pid} — {excerpt} ({label.name}, {label.date})")
         return "; ".join(parts)
 
-    content = (
-        "INCONSISTENCY: two sources disagree (nightly check; a second reading confirmed it).\n"
-        f"Side A: {line(sides.a)}\n"
-        f"Side B: {line(sides.b)}\n"
-        f"Second reading: {reason or 'no reason recorded'}"
-    )
+    changes = [p for p in pairs if p.is_update]
+    only_changes = bool(pairs) and len(changes) == len(pairs)
+    if only_changes:
+        # the second reading called this a change and the update
+        # question agreed; the owner says which value holds, or both.
+        content = (
+            "INCONSISTENCY: a value changed between two sources (nightly check; "
+            "the update question settled it).\n"
+            f"Side A: {line(sides.a)}\n"
+            f"Side B: {line(sides.b)}\n"
+            f"Update reading: {reason or 'no reason recorded'}"
+        )
+    else:
+        content = (
+            "INCONSISTENCY: two sources disagree (nightly check; a second reading confirmed it).\n"
+            f"Side A: {line(sides.a)}\n"
+            f"Side B: {line(sides.b)}\n"
+            f"Second reading: {reason or 'no reason recorded'}"
+        )
     extras = [pid for pid in sides.members if pid not in (rep_a.id, rep_b.id)]
     provenance = [
         ProvenanceRef(
@@ -278,13 +333,20 @@ def build_census_record(
         ),
     ]
     properties: dict[str, Any] = {
-        ORIGIN_KEY: CENSUS_ORIGIN,
+        ORIGIN_KEY: CENSUS_UPDATE_ORIGIN if only_changes else CENSUS_ORIGIN,
         SIDES_KEY: {"a": list(sides.a), "b": list(sides.b)},
         SOURCES_KEY: {pid: sorted(set(sources.get(pid, ()))) for pid in sides.members},
         PAIRS_KEY: [p.to_payload() for p in pairs],
     }
     if replaces is not None:
         properties[REPLACES_KEY] = replaces
+    if changes:
+        # the update rung that settled the record's change (the
+        # representative pair's when it is one), and whether rung 2.5 would
+        # have admitted any of its changes (§3).
+        decider = read if read is not None and read.is_update else changes[0]
+        properties[DECIDED_BY_KEY] = decider.decided_by
+        properties[ADMITTED_KEY] = any(p.admitted for p in changes)
     return Particle(
         content=content,
         confidence=Confidence(
@@ -617,3 +679,33 @@ def select_under_cap(is_new: Sequence[bool], *, cap: int) -> tuple[list[int], li
         else:
             waiting.append(index)
     return opened, waiting
+
+
+# ---------------------------------------------------------------------------
+# Census changes
+# ---------------------------------------------------------------------------
+
+
+class ChangeRoute(StrEnum):
+    """What a census change's update answer does."""
+
+    DISCLOSE = "disclose"
+    """The pair joins pass 3b as a confirmed pair does, marked as a change."""
+    KEEP = "keep"
+    """Nothing is written; the ledger holds the answer."""
+
+
+def route_census_change(verdict: SlotVerdict | None, in_view_together: bool) -> ChangeRoute:
+    """Route one census change by its update verdict (pure).
+
+    ``verdict`` is the update ladder's settled answer, ``None`` when it
+    abstained. ``in_view_together`` is the disclosure condition that some
+    reader sees both claims, or that the store was never rescoped.
+    A change, or a fixed slot given two values,
+    that one reader sees is disclosed; any other answer keeps both claims as
+    they are. No answer retires a claim on
+    this route.
+    """
+    if verdict in (SlotVerdict.CHANGES, SlotVerdict.FIXED) and in_view_together:
+        return ChangeRoute.DISCLOSE
+    return ChangeRoute.KEEP

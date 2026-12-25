@@ -41,11 +41,13 @@ from __future__ import annotations
 import json
 import logging
 import re
+from functools import partial
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from particles.config import get_config
+from particles.core.open_enum import decode_known
 from particles.core.schema import (
     ApplicabilityClause,
     AssertionModality,
@@ -62,6 +64,7 @@ from particles.extraction.components import (
     record_component,
     record_prompt_components,
 )
+from particles.extraction.convert import off_loop
 from particles.extraction.general import (
     PATH_CHUNKED,
     PATH_SINGLE_PASS,
@@ -219,10 +222,6 @@ def journal_prompt_components() -> list[PromptComponent]:
     ]
 
 
-def _build_journal_prompt() -> str:
-    return assemble_prompt(journal_prompt_components())
-
-
 def journal_parse_digest() -> str:
     """The digest of the journal's reply-to-claim code (see ``parse_component_digest``)."""
     return component_digest(
@@ -307,7 +306,7 @@ class JournalExtractor:
         supersede_ids: frozenset[str] = sup_obj if isinstance(sup_obj, frozenset) else frozenset()
         declare_components(journal_component_table())
         record_component(ROUTING, routing_component_digest())
-        text = self._normalise_text(content, is_markdown=is_markdown)
+        text = await off_loop(partial(self._normalise_text, content, is_markdown=is_markdown))
         if not text.strip():
             return ExtractionResult(quality_notes=["Empty content"])
         return await self._extract_claims(
@@ -549,8 +548,9 @@ def _parse_journal_response(raw: str) -> tuple[list[CandidateParticle], list[str
             nature = UncertaintyNature.EPISTEMIC
             notes.append(f"Claim {i} has invalid uncertainty_nature; defaulted to EPISTEMIC")
         try:
-            modality = AssertionModality(
-                str(item.get("assertion_modality", "FALSIFIABLE")).strip().upper()
+            modality = decode_known(
+                AssertionModality,
+                str(item.get("assertion_modality", "FALSIFIABLE")).strip().upper(),
             )
         except ValueError:
             modality = AssertionModality.FALSIFIABLE

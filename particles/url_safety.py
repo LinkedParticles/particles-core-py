@@ -117,7 +117,7 @@ def validate_fetch_url(url: str) -> None:
         raise UnsafeUrlError(f"URL {url!r} has no hostname")
     egress.check_url(url, "fetch")
 
-    for ip in _resolve_all(parsed.hostname):
+    for ip in _resolve_all(_connect_host(parsed.hostname)):
         if _is_blocked_ip(ip):
             raise UnsafeUrlError(
                 f"Refusing to fetch {parsed.hostname!r}: resolves to a "
@@ -126,19 +126,31 @@ def validate_fetch_url(url: str) -> None:
             )
 
 
+def _connect_host(host: str) -> str:
+    """``host`` in the one form resolved, verified and recorded (RE2, RE3).
+
+    Raises:
+        UnsafeUrlError: ``host`` is no valid host name.
+    """
+    try:
+        return egress.ascii_host(host)
+    except ValueError as exc:
+        raise UnsafeUrlError(f"Refusing to connect to {host!r}: {exc}.") from exc
+
+
 def _resolve_all(hostname: str) -> list[IPAddress]:
     """Resolve ``hostname`` to all of its IPv4 + IPv6 addresses.
 
     If ``hostname`` is already an IP literal, return it directly without DNS.
     Raises ``UnsafeUrlError`` (fail-closed) if the hostname does not resolve.
     """
-    try:
-        return [ipaddress.ip_address(hostname)]
-    except ValueError:
-        pass  # not a literal IP; fall through to DNS
+    literal = egress.ip_literal(hostname)
+    if literal is not None:
+        return [literal]
 
     try:
-        addrinfo = socket.getaddrinfo(hostname, None)
+        # Bytes, which the resolver takes as they are: it re-encodes a str.
+        addrinfo = socket.getaddrinfo(_connect_host(hostname).encode("ascii"), None)
     except socket.gaierror as exc:
         raise UnsafeUrlError(
             f"Could not resolve hostname {hostname!r}: {exc}. Refusing to fetch (fail-closed)."
@@ -204,7 +216,7 @@ def resolve_and_pin(
     """
     egress.check(host, port, "subprocess fetch")
     resolver: Resolver = resolve if resolve is not None else _resolve_all
-    addrs = resolver(host)
+    addrs = resolver(_connect_host(host))
     if not addrs:
         raise UnsafeUrlError(
             f"Refusing to connect to {host!r}: hostname did not resolve (fail-closed)."
@@ -247,15 +259,10 @@ def host_is_loopback(host: str | None) -> bool:
     """
     if not host:
         return False
-    h = host.strip().lower()
-    if h == "localhost":
+    if host.strip().lower() == "localhost":
         return True
-    h = h.removeprefix("[").removesuffix("]")
-    h = h.split("%", 1)[0]
-    try:
-        return ipaddress.ip_address(h).is_loopback
-    except ValueError:
-        return False
+    ip = egress.ip_literal(host)
+    return ip is not None and ip.is_loopback
 
 
 def is_cleartext_remote(url: str) -> bool:
@@ -279,8 +286,26 @@ _SCHEME_RE = re.compile(r"^(\s*[A-Za-z][A-Za-z0-9+.-]*://)([^/?#]*)")
 _AUTHORITY_RE = re.compile(r"^(?:[A-Za-z0-9._~%-]*|\[[0-9A-Fa-f:.]*\])(?::\d*)?$")
 
 
+#: What a printed URL, or an environment value the install did not choose (an
+#: engine token the owner pinned by hand), shows in place of what it hides.
+HIDDEN_VALUE = "<hidden>"
+
+
+def shown_url(value: str) -> str:
+    """A URL or store DSN as it may be printed: no userinfo, and any query or fragment hidden.
+
+    A DSN may carry its password as a query parameter (``?password=…``), which
+    removing the userinfo leaves in place (security review 2026-10-28-2, AA23).
+    Every place that prints or logs an endpoint or a DSN calls this, never
+    :func:`url_without_userinfo`, which keeps the query.
+    """
+    shown = url_without_userinfo(value)
+    cut = min((i for i in (shown.find("?"), shown.find("#")) if i >= 0), default=-1)
+    return shown if cut < 0 else f"{shown[:cut]}?{HIDDEN_VALUE}"
+
+
 def url_without_userinfo(url: str) -> str:
-    """``url`` with any ``user:password@`` removed, for printing or logging it.
+    """``url`` with any ``user:password@`` removed: :func:`shown_url`'s first half.
 
     An operator can write a credential into an endpoint's userinfo
     (``http://user:token@gateway``), and a refusal, a warning or a diagnostic
@@ -356,36 +381,61 @@ def _schemeless_without_userinfo(url: str) -> str:
 # (N13 / D22, SECURITY_REVIEW_20261024-1)
 # ---------------------------------------------------------------------------
 
-#: ``-c`` options every local-only git subprocess passes (class 3).
-#: A repository's own ``.git/config`` can name a program git runs by itself,
-#: and ``core.fsmonitor`` runs on any index refresh, ``ls-files`` and
-#: ``rev-parse`` included, so a planted config in a checkout the operator names
-#: would otherwise execute. ``diff`` callers also pass ``--no-ext-diff
-#: --no-textconv``. A caller that also stages or commits adds its own
-#: hardening on top (the memory projection's ``_HARDENING_CONFIG`` disables
-#: hooks and skips a repository whose config names a filter driver).
-GIT_LOCAL_ARGS: tuple[str, ...] = ("-c", "core.fsmonitor=false")
+#: ``-c`` options every local-only git subprocess passes (class 3),
+#: always beside :func:`local_git_env`. A repository's own ``.git/config`` can
+#: name a program git runs by itself, and ``core.fsmonitor`` runs on any index
+#: refresh, ``ls-files`` and ``rev-parse`` included, so a planted config in a
+#: checkout the operator names would otherwise execute. ``diff`` callers also
+#: pass ``--no-ext-diff --no-textconv``. A caller that also stages or commits
+#: adds its own hardening on top (the memory projection's ``_HARDENING_CONFIG``
+#: disables hooks and skips a repository whose config names another program).
+#:
+#: ``diff.ignoreSubmodules`` keeps git from inspecting a repository nested in the
+#: checkout, which it does by starting git there, under that repository's own
+#: config (security review 2026-12-23-1, RD4). A ``submodule.<name>.ignore`` the
+#: checkout sets outranks it, so a caller that stages also leaves nested
+#: repositories out of its pathspec.
+GIT_LOCAL_ARGS: tuple[str, ...] = (
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "diff.ignoreSubmodules=all",
+)
 
-#: Environment variables that point git at a repository other than the one its
-#: arguments name. A git hook exports several of them, so a subprocess run from
-#: inside one would otherwise reach the hook's repository.
-GIT_REDIRECT_VARS = frozenset(
+#: The only inherited ``GIT_*`` variables a local git subprocess keeps: who a
+#: commit is by. They name no repository, configuration or program.
+_GIT_IDENTITY_VARS = frozenset(
     {
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_COMMON_DIR",
-        "GIT_NAMESPACE",
-        "GIT_PREFIX",
+        "GIT_AUTHOR_NAME",
+        "GIT_AUTHOR_EMAIL",
+        "GIT_AUTHOR_DATE",
+        "GIT_COMMITTER_NAME",
+        "GIT_COMMITTER_EMAIL",
+        "GIT_COMMITTER_DATE",
     }
 )
 
 
 def local_git_env(environ: Mapping[str, str]) -> dict[str, str]:
-    """``environ`` without the repository-redirect variables, for a local git query."""
-    return {k: v for k, v in environ.items() if k not in GIT_REDIRECT_VARS}
+    """The environment for git over a checkout already on this machine (RC3).
+
+    A local git command needs no transport, yet a repository can make it start
+    one: with a partial-clone remote in its config, reading an object it lacks
+    fetches it, through the program ``core.sshCommand`` or the remote's
+    ``uploadpack`` names. ``GIT_NO_LAZY_FETCH`` turns that fetch off, and an
+    empty ``GIT_ALLOW_PROTOCOL`` refuses every transport, for a git older than
+    the first variable too. The command then fails on the missing object.
+
+    Every inherited ``GIT_*`` variable but the commit identity is dropped: they
+    can point git at another repository (a git hook exports several), add
+    configuration, or name a program. ``PATH`` keeps only the entries no other
+    user may write.
+    """
+    env = {k: v for k, v in environ.items() if not k.startswith("GIT_") or k in _GIT_IDENTITY_VARS}
+    env["GIT_NO_LAZY_FETCH"] = "1"
+    env["GIT_ALLOW_PROTOCOL"] = ""
+    env["PATH"] = pinned_subprocess_env({"PATH": environ.get("PATH", os.defpath)})["PATH"]
+    return env
 
 
 #: Variables that send a subprocess's connection through a proxy or swap the
@@ -640,6 +690,11 @@ class ValidatingTransport(httpx.AsyncHTTPTransport):
     connect-timeout budget is shared rather than multiplied: each address but
     the last gets half of what remains and the last gets the rest (libcurl's
     rule), so a dead host still fails within one connect timeout.
+
+    The request gets its named URL back once the hop is answered, so
+    ``response.url`` says which host served it and a relative redirect resolves
+    against that name, never against the pinned address (security review
+    2026-12-23-1, RD2).
     """
 
     def __init__(self, *, resolve: Resolver | None = None, **kwargs: Any) -> None:
@@ -649,11 +704,13 @@ class ValidatingTransport(httpx.AsyncHTTPTransport):
         self._resolve: Resolver = resolve if resolve is not None else _resolve_all
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        host = request.url.host
+        # The bytes of the ``Host`` header, not ``url.host``, which decodes an
+        # international name that the resolver and TLS would encode otherwise.
+        host = request.url.raw_host.decode("ascii")
         # The no-egress posture first, before any lookup; every
         # redirect hop passes here, so each hop's host is checked.
         egress.check(host, request.url.port or egress.host_port(str(request.url))[1], "fetch")
-        addrs = self._resolve(host)
+        addrs = self._resolve(_connect_host(host))
         if not addrs:
             raise UnsafeUrlError(
                 f"Refusing to connect to {host!r}: hostname did not resolve (fail-closed)."
@@ -683,7 +740,9 @@ class ValidatingTransport(httpx.AsyncHTTPTransport):
                     "connect": remaining if last else remaining / 2,
                 }
             try:
-                return await super().handle_async_request(request)
+                response = await super().handle_async_request(request)
+                request.url = url
+                return response
             except (httpx.ConnectError, httpx.ConnectTimeout):
                 if last:
                     raise

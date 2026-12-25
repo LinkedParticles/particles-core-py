@@ -37,6 +37,8 @@ from decimal import Decimal, InvalidOperation
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
+from particles.core.open_enum import is_recognised
+
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
@@ -190,6 +192,10 @@ def match_claim(claim: StructuredClaim, filters: ClaimFilters) -> ClaimMatch:
         ValueError: If a gt/lt bound itself does not parse to a comparable
             type — a caller error the surfaces validate before dispatch.
     """
+    if not all(is_recognised(t.kind) for t in (claim.subject, claim.predicate, claim.object)):
+        # A term of a kind this SDK does not know: the claim is read as
+        # un-annotated, so no structured filter matches it.
+        return ClaimMatch.UNMATCHED
     if filters.predicate is not None and claim.predicate.value.casefold() != (
         filters.predicate.casefold()
     ):

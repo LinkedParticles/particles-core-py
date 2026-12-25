@@ -54,8 +54,12 @@ SOURCE_TYPE_ISSUER = "NUMISTA_API_ISSUER"
 SOURCE_TYPE_LISTING = "NUMISTA_LISTING_HTML"
 
 NUMISTA_API_BASE = "https://api.numista.com/v3"
-NUMISTA_COIN_RE = re.compile(r"en\.numista\.com/(?:catalogue/pieces(\d+)\.html|(\d+)/?$)")
-NUMISTA_ISSUER_RE = re.compile(r"en\.numista\.com/catalogue/(?:index\.php|[^/]+-\d+\.html)")
+# Anchored to the scheme and host: unanchored, any site whose path or query held
+# Numista's address was read as a Numista page (RC9).
+NUMISTA_COIN_RE = re.compile(r"^https?://en\.numista\.com/(?:catalogue/pieces(\d+)\.html|(\d+)/?$)")
+NUMISTA_ISSUER_RE = re.compile(
+    r"^https?://en\.numista\.com/catalogue/(?:index\.php|[^/]+-\d+\.html)"
+)
 
 # Numista issuer code → short suffix used in subject names
 _ISSUER_SUFFIX: dict[str, str] = {

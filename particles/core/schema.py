@@ -18,6 +18,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from particles.core.open_enum import OpenStrEnum, is_recognised, is_unrecognised
 from particles.core.provisional import ProvisionalMark
 from particles.core.schema_version import (
     SchemaCompatibility,
@@ -36,6 +37,16 @@ SCHEMA_VERSION = "1.0.0"
 #: only once this one is on PyPI: ``tests/test_schema_version.py`` and
 #: ``release_publish.py --publish`` enforce the two halves.
 TOLERANT_GUARD_SINCE = "1.208.0"
+
+#: The first release that reads an unknown member of an open record enum instead
+#: of raising. Every SDK published before it raises on one, so an
+#: open enum gains a member beyond ``RECORD_ENUM_BASELINE`` (``core/open_enum.py``)
+#: only in a later release, and only once this one is on PyPI:
+#: ``tests/test_open_enum_baseline.py`` and ``release_publish.py --publish``
+#: enforce it. ``None`` until the record that adds the first such member names
+#: the release that shipped the convention (the tagger picks versions, so the
+#: release that implements it cannot name itself).
+OPEN_ENUMS_SINCE: str | None = None
 
 
 class SchemaVersionMismatchError(Exception):
@@ -126,7 +137,7 @@ class UncertaintyNature(StrEnum):
     EPISTEMIC = "EPISTEMIC"  # reducible; per PSUM UncertaintyNature
 
 
-class AssertionModality(StrEnum):
+class AssertionModality(OpenStrEnum):
     """What *kind* of assertion a particle makes: the default for its adjudicability.
 
     Orthogonal to ``uncertainty_nature`` (which presupposes a fact of the
@@ -138,7 +149,8 @@ class AssertionModality(StrEnum):
     the claim: it is stamped with the classifier that set it, an operator may
     correct it, and a lens may read it differently at read time only.
     Default ``FALSIFIABLE`` keeps every existing particle
-    unchanged. Closed enum: adding a modality is an additive minor change.
+    unchanged. Open enum: an unknown modality reads as not
+    adjudicable, the side every non-``FALSIFIABLE`` member is already on.
     """
 
     FALSIFIABLE = "FALSIFIABLE"  # default — observer-independent, truth-apt
@@ -160,7 +172,7 @@ class ValidKind(StrEnum):
     STATE = "STATE"
 
 
-class ParticleType(StrEnum):
+class ParticleType(OpenStrEnum):
     CLAIM = "CLAIM"
     REVIEW = "REVIEW"  # human review annotation records
     # Prose-level structural connective tissue: a NARRATIVE's
@@ -267,7 +279,7 @@ class AudienceHint(StrEnum):
     REGULATORY = "REGULATORY"  # full provenance citations
 
 
-class RelationType(StrEnum):
+class RelationType(OpenStrEnum):
     """Typed edge between two particles (§6.10).
 
     The registry of well-known values is documented. Today
@@ -304,7 +316,7 @@ class RelationType(StrEnum):
     MENTIONS = "MENTIONS"
 
 
-class RelationCreatedBy(StrEnum):
+class RelationCreatedBy(OpenStrEnum):
     """How a particle relation came to exist (§6.10).
 
     Mirrors PolicyProvenance for SourceTrustStatement: the relation
@@ -361,7 +373,7 @@ class JudgeVerdictKind(StrEnum):
     UNSURE = "UNSURE"  # ambiguous — reported, never auto-linked
 
 
-class TermKind(StrEnum):
+class TermKind(OpenStrEnum):
     """What one term of a structured claim *is*.
 
     ``TOKEN`` is the honest middle: a lexical name for an entity or relation
@@ -417,8 +429,12 @@ class ClaimTerm(BaseModel):
 
     @model_validator(mode="after")
     def _check_literal_qualifiers(self) -> ClaimTerm:
-        if self.kind is not TermKind.LITERAL and (
-            self.datatype is not None or self.language is not None
+        # The qualifier rule is a known kind's; a kind this SDK does not know
+        # carries whatever its writer gave it.
+        if (
+            is_recognised(self.kind)
+            and self.kind is not TermKind.LITERAL
+            and (self.datatype is not None or self.language is not None)
         ):
             raise ValueError("datatype/language are permitted only on a LITERAL term")
         if self.datatype is not None and self.language is not None:
@@ -765,6 +781,51 @@ class Particle(BaseModel):
         return self
 
 
+def has_unrecognised_term(claim: StructuredClaim) -> bool:
+    """Whether any term of ``claim`` is of a kind this SDK does not know."""
+    return not all(is_recognised(t.kind) for t in (claim.subject, claim.predicate, claim.object))
+
+
+def readable_structured_claim(
+    claim: StructuredClaim | None, canonical_form: CanonicalForm
+) -> StructuredClaim | None:
+    """The annotation an older SDK reads: absent when a term's kind is unknown.
+
+    Absence of a derived annotation is legal and permanent, so a
+    ``PROSE`` particle whose annotation names a kind this SDK does not know
+    reads as un-annotated, and no structured comparison, report or export sees
+    it; the stored column is untouched. A ``STRUCTURED`` particle must carry its
+    annotation, which is its assertion, so it keeps it, and the structured
+    filters pass it by (:func:`particles.core.claims.match_claim`).
+    """
+    if claim is None or canonical_form is CanonicalForm.STRUCTURED:
+        return claim
+    return None if has_unrecognised_term(claim) else claim
+
+
+def unrecognised_members(particle: Particle, claim: StructuredClaim | None = None) -> list[str]:
+    """The open-enum fields of ``particle`` holding a member this SDK does not know.
+
+    ``claim`` is the unit's annotation as carried, which an older SDK may read
+    as absent on the particle itself.
+    """
+    fields = {
+        "status_reason": particle.status_reason,
+        "particle_type": particle.particle_type,
+        "assertion_modality": particle.assertion_modality,
+        "calibration_source": particle.confidence.calibration_source,
+    }
+    out = [
+        f"{name}={value.value}"
+        for name, value in fields.items()
+        if value is not None and is_unrecognised(value)
+    ]
+    if claim is not None:
+        terms = (claim.subject, claim.predicate, claim.object)
+        out += sorted({f"term_kind={t.kind.value}" for t in terms if is_unrecognised(t.kind)})
+    return out
+
+
 def is_truth_apt(particle: Particle) -> bool:
     """Whether the engine should apply truth-semantics to this particle.
 
@@ -773,8 +834,14 @@ def is_truth_apt(particle: Particle) -> bool:
     L-IDX-01 co-evidential suggestion gate on. Non-truth-apt particles
     (evaluative / experiential / constitutive) co-exist and are never
     contradiction-checked, trust-arbitrated, or co-evidentially clustered.
+
+    A particle of a type this SDK does not know is never truth-apt here, and
+    an unknown modality is not ``FALSIFIABLE``, so an older SDK never
+    arbitrates a record it cannot read (§3.3).
     """
-    return particle.assertion_modality == AssertionModality.FALSIFIABLE
+    return particle.assertion_modality == AssertionModality.FALSIFIABLE and is_recognised(
+        particle.particle_type
+    )
 
 
 class Snapshot(BaseModel):
@@ -1337,6 +1404,15 @@ class QueryRequest(BaseModel):
     # view, EXPERIENTIAL for a feelings view, etc.
     assertion_modality: AssertionModality | None = None
     recency_window_days: int | None = None
+
+    @field_validator("assertion_modality")
+    @classmethod
+    def _known_modality(cls, value: AssertionModality | None) -> AssertionModality | None:
+        """A requested modality is input, so an unknown one is refused."""
+        if value is not None and not is_recognised(value):
+            raise ValueError(f"{value.value!r} is not a valid AssertionModality")
+        return value
+
     audience: AudienceHint = AudienceHint.GENERAL
     top_k: int = Field(default=40, ge=1, le=200)
     subject_id: str | None = None  # filter to particles about a specific subject
@@ -2131,6 +2207,10 @@ class QueryResponse(BaseModel):
     # reconstructible (rung 4). Born-retired rows are never counted. Always 0
     # on a normal query.
     as_of_excluded_undatable: int = 0
+    # how many candidates were left out because their
+    # particle_type is one this SDK does not know (written by a newer SDK).
+    # Always 0 on a store this SDK's own version wrote.
+    unrecognised_type_excluded: int = 0
     # echo of the request's world-time window; None on a read with
     # no window.
     window: TimeWindow | None = None
@@ -2263,7 +2343,12 @@ class GraphNode(BaseModel):
     subject_id: str
     # disambiguated display name.
     label: str
+    # The effective class: the stored class, otherwise the Wikidata class.
     subject_class: str | None = None
+    # The subject's Wikidata class (its item's first instance-of, a ``wd:``
+    # CURIE), shown beside a stored class and matched by a class filter. Left
+    # out of the JSON when absent, so a large member list stays small.
+    wikidata_class: str | None = Field(default=None, exclude_if=lambda v: v is None)
     # Hop distance from the scope anchor (0 = anchor / retrieval-hit subject).
     hop: int = 0
     # Max effective confidence over the node's in-scope ACTIVE particles —
@@ -2279,6 +2364,12 @@ class GraphNode(BaseModel):
     cargo: list[str] = Field(default_factory=list)
     # How many cargo particles the per-subject cap dropped (0 = uncapped).
     cargo_truncated: int = 0
+    # The group this subject sits in, numbered from 0 by size:
+    # subjects that share particles, found at render time from the links among
+    # the rendered subjects. None for the anchor, for a subject in no group and
+    # outside the subject scope. An arrangement of the picture, never a belief:
+    # it is not stored and feeds no rank, no confidence and no cut.
+    cluster: int | None = None
     # the mark of a Subject an agent principal minted and nobody
     # confirmed; None for a confirmed Subject.
     provisional: ProvisionalMark | None = None
@@ -2295,6 +2386,175 @@ class GraphEdge(BaseModel):
     particle_id: str
     source: str
     target: str
+
+
+class GraphLink(BaseModel):
+    """How many particles join one pair of rendered subjects.
+
+    One entry per rendered pair joined by at least one particle in the lens, in
+    a subject-scope render. A client takes a line's width from
+    ``particle_count``, never from how many particles arrived, since a pair of
+    neighbours renders at most ``graph.max_particles_per_link`` beyond the
+    scope's own.
+    """
+
+    source: str
+    target: str
+    # Every current particle in the lens that names both subjects.
+    particle_count: int
+    # How many of those this render omits (0 = all rendered).
+    truncated: int = 0
+
+
+#: The kinds of part an overview divides a neighbourhood into.
+GraphPartKind = Literal["group", "smaller_groups", "ungrouped"]
+
+#: What a caller asks a one-hop subject scope for: its subjects,
+#: the overview of counted parts, or the overview only when the node cap would
+#: bind.
+GraphViewChoice = Literal["subjects", "groups", "auto"]
+
+#: How many members an opened part lists: the first
+#: ``graph.group_members_listed``, or every member up to
+#: ``graph.max_overview_subjects``. An overview lists the first few whatever
+#: is asked.
+GraphMembersChoice = Literal["listed", "all"]
+
+#: What a notice is: what the render shows, something a cap, a
+#: floor or an exclusion left out, or an explanation that omits nothing. A
+#: closed vocabulary: a reader that meets a value it does not know shows the
+#: notice as a limit on the view.
+GraphNoticeKind = Literal["scope", "limit", "note"]
+
+#: Where a notice applies: to what is drawn or counted, or to a
+#: list in the panel of one subject or one line.
+GraphNoticeWhere = Literal["view", "panel"]
+
+
+class GraphNotice(BaseModel):
+    """One disclosure line of a render, with what it is.
+
+    ``GraphData.disclosures`` holds every sentence; ``notices`` holds the same
+    sentences classified, so a page can state scope in its header, give the
+    limits one line and state a list's cap in the list.
+    """
+
+    kind: GraphNoticeKind
+    where: GraphNoticeWhere = "view"
+    # The sentence, word for word as ``GraphData.disclosures`` carries it.
+    text: str
+    # The same fact in a few words, with its count. None for a scope notice,
+    # which a page states in its header.
+    short: str | None = None
+    # The configuration key the sentence names, when it names one.
+    knob: str | None = None
+
+
+class GraphGroupMember(BaseModel):
+    """One named subject of a part of a neighbourhood overview."""
+
+    subject_id: str
+    # disambiguated display name.
+    label: str
+    # The effective class and the Wikidata class beside it.
+    subject_class: str | None = None
+    wikidata_class: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    # How many particles in the lens it shares with the anchor.
+    link_weight: int = 0
+    # True when the subject is past graph.max_overview_subjects: its links to
+    # other subjects were not read, so it is counted with the ungrouped
+    # subjects whatever it links to.
+    unread: bool = False
+
+
+class GraphGroupTitle(BaseModel):
+    """A written title of one group of an overview.
+
+    Text a model composed from the store's claims about the group's members.
+    It is a caption the engine wrote and never a belief: it has no particle
+    id, no confidence and no source of its own, and it names the model and
+    the claims it was written from. A title is returned only to a reader who
+    can see every one of those claims.
+    """
+
+    text: str
+    # What composed the text. ``model`` is the only value defined so far.
+    source: Literal["model"] = "model"
+    # The ``provider:model`` pairing that wrote it.
+    written_by: str
+    written_at: datetime
+    # How many claims the brief quoted and how many members it listed.
+    claims: int
+    members: int
+    # The claims quoted. The MCP tool omits them unless the caller asks.
+    basis_particle_ids: list[str] = Field(default_factory=list)
+
+
+class GraphGroup(BaseModel):
+    """One part of a subject's neighbourhood, counted and not drawn.
+
+    An overview divides the whole one-hop neighbourhood into parts: the largest
+    groups of subjects that share particles, the smaller groups together, and
+    the subjects in no group. Every neighbour is in exactly one. A part is an
+    arrangement of the picture, found at render time and never stored: it feeds
+    no rank, no confidence and no cut, and its caption is not a claim the store
+    makes.
+    """
+
+    kind: GraphPartKind
+    # The part's address: the id of its first member. Opening a part names a
+    # subject and never a group number, which can change between two requests.
+    part: str
+    # The group's number, from 0 by size; None for the other two.
+    number: int | None = None
+    member_count: int
+    # How many groups the part holds: 1 for a group, 0 for the ungrouped.
+    group_count: int = 0
+    # The labels of the first three members and a count of the rest, or what
+    # the part is, for the smaller groups and the ungrouped subjects.
+    caption: str
+    # A written title, when the engine holds one that matches this group and
+    # the reader can see the claims behind it. The caption stays.
+    title: GraphGroupTitle | None = None
+    # The first graph.group_members_listed members, most linked among the
+    # neighbours first, then by particles shared with the anchor, then by id.
+    # An opened part asked for with members="all" lists every member, up to
+    # graph.max_overview_subjects.
+    members: list[GraphGroupMember] = Field(default_factory=list)
+    # Particles in the lens that name the anchor and at least one member.
+    particle_count: int = 0
+    # The highest effective confidence among those particles: a display
+    # aggregate computed at read time, never stored.
+    max_effective_confidence: float = 0.0
+    # Members per effective class (the stored class, otherwise the Wikidata
+    # class), and the members that carry none.
+    classes: dict[str, int] = Field(default_factory=dict)
+    unclassed: int = 0
+    # Of the members counted under a ``wd:`` class, how many read it through
+    # a scored link (between the floor and 1.0) rather than an asserted one.
+    wikidata_scored: int = 0
+    # Pairs of the part's members that share at least one particle in the
+    # lens: the lines a picture of the part draws among its subjects.
+    member_links: int = 0
+    # Those of them that join two different groups among the part's own
+    # members, as grouping finds them. A group part with at
+    # least graph.part_groups_min_crossing_lines of these opens as its own
+    # groups under view=auto.
+    cross_group_links: int = 0
+
+
+class GraphGroupLink(BaseModel):
+    """How many particles join two parts of an overview.
+
+    A count with no particle behind it: opening either part renders the links
+    inside that part, not the ones that cross.
+    """
+
+    # The two parts' addresses, in the order the parts are listed.
+    source: str
+    target: str
+    # Particles in the lens that name a member of each part.
+    particle_count: int
 
 
 class GraphSupersession(BaseModel):
@@ -2323,6 +2583,12 @@ class GraphCensus(BaseModel):
     dropped_below_threshold: int = 0
     # rung-4 fail-closed exclusions in an as-of render; always 0 otherwise.
     excluded_undatable: int = 0
+    # Particles on links between neighbours that the per-link cap left out;
+    # 0 when the cap did not bind.
+    link_particles_omitted: int = 0
+    # Subjects an overview counts in its parts and does not draw:
+    # the candidates less the anchor. 0 in a subject render.
+    grouped_subjects: int = 0
 
 
 class GraphData(BaseModel):
@@ -2341,15 +2607,37 @@ class GraphData(BaseModel):
     as_of: datetime | None = None
     # True when retired supersession-chain ancestors are included.
     history: bool = False
+    # In ring order for a subject scope: the anchor, then each hop's groups in
+    # number order and its ungrouped subjects.
     nodes: list[GraphNode]
     edges: list[GraphEdge]
+    # Exact particle counts per rendered subject pair; empty
+    # outside the subject scope and when graph.neighbour_links is off.
+    links: list[GraphLink] = Field(default_factory=list)
+    # Which of the two shapes this is. "subjects" draws the
+    # scope's subjects; "groups" is the overview of one subject's neighbourhood:
+    # ``nodes`` holds the anchor alone and ``groups`` counts every neighbour.
+    # With ``enclosing`` set it is the overview of one part of that
+    # neighbourhood, and ``groups`` counts every member of the part.
+    view: Literal["subjects", "groups"] = "subjects"
+    # The parts of an overview, groups first in number order. In a subject
+    # render opened on one part, that part alone; otherwise empty.
+    groups: list[GraphGroup] = Field(default_factory=list)
+    # The part of the neighbourhood this render is inside: set
+    # on the overview of a part and on a part of a part, None otherwise. It
+    # carries the part's written title when the reader may see one.
+    enclosing: GraphGroup | None = None
+    # Particle counts between the parts of an overview; empty otherwise.
+    group_links: list[GraphGroupLink] = Field(default_factory=list)
     supersessions: list[GraphSupersession] = Field(default_factory=list)
     # Every rendered particle's epistemics payload, keyed by particle id.
     particles: dict[str, GraphParticleInfo] = Field(default_factory=dict)
     census: GraphCensus
     # Human-readable disclosure lines (cap bindings, threshold drops,
-    # undatable exclusions) rendered as the page banner.
+    # undatable exclusions), every one of them, in the form.
     disclosures: list[str] = Field(default_factory=list)
+    # The same lines, each with what it is and where it applies.
+    notices: list[GraphNotice] = Field(default_factory=list)
 
 
 class CalibrationBucket(BaseModel):
@@ -2385,8 +2673,9 @@ class CurationPrecisionKind(BaseModel):
     """How one card kind fared with the operator over a window.
 
     ``acted``, ``dismissed`` and ``snoozed`` count cards by the strongest
-    gesture or ruling recorded on them in the window; ``open`` and ``expired``
-    count cards the retained collections hold that got no gesture at all.
+    gesture or ruling recorded on them in the window; ``open``, ``dormant`` and
+    ``expired`` count cards the retained collections hold that got no gesture
+    at all.
     ``precision`` is ``acted / (acted + dismissed)``: of the cards the operator
     ruled on, the share that were real. ``acted_means`` and
     ``dismissed_means`` say what those two outcomes mean for this kind, since a
@@ -2395,13 +2684,17 @@ class CurationPrecisionKind(BaseModel):
     """
 
     kind: str
-    #: Cards in the denominator: decided + snoozed + open + expired.
+    #: Cards in the denominator: decided + snoozed + open + dormant + expired.
     offered: int
     acted: int
     dismissed: int
     snoozed: int
-    #: In the current collection, untouched in the window.
+    #: In the current collection, untouched in the window, and offered.
     open: int
+    #: In the current collection and untouched, but dormant: no session has
+    #: reached its beliefs, so the queue did not offer it. Zero
+    #: when the reach rule is not applied. Never counted as dismissed or expired.
+    dormant: int = 0
     #: Left a retained collection, or was closed by the system, untouched.
     expired: int
     #: ``acted / (acted + dismissed)``; ``None`` when nothing was decided.
@@ -2430,14 +2723,42 @@ class CurationPrecision(BaseModel):
     dismissed: int = 0
     snoozed: int = 0
     open: int = 0
+    dormant: int = 0
     expired: int = 0
     precision: float | None = None
+    #: Whether the reach rule divided the open cards; the dormant
+    #: column is shown only then.
+    reach_applied: bool = False
     #: Events in the window that were read for gestures and rulings.
     events_read: int = 0
     unattributed_events: int = 0
     #: Retained collections the open / expired counts were read from.
     snapshots_read: int = 0
     snapshot_built_at: datetime | None = None
+
+
+class CurationQueueCounts(BaseModel):
+    """The open curation cards by kind, as the queue divides them.
+
+    Read from the newest stored collection with the same live filters the
+    queue applies, so it matches what ``particles curate`` and the web UI
+    count. ``awake`` are the cards the queue offers, ``dormant`` the open cards
+    no session has reached, and ``on_request`` the cards listed only when their
+    kind is asked for. When the reach rule is not applied every open card is
+    awake. Keyed by card kind; a kind with no card is absent.
+    """
+
+    built_at: datetime | None = None
+    reach_applied: bool = False
+    #: The reach window, in days: a card is dormant when no session reached
+    #: its beliefs inside it.
+    reach_window_days: int = 90
+    awake: dict[str, int] = Field(default_factory=dict)
+    dormant: dict[str, int] = Field(default_factory=dict)
+    on_request: dict[str, int] = Field(default_factory=dict)
+    #: Subjectless claims the collection left out of the subject cards as
+    #: reporting only their session's moment; not in any count above.
+    session_bound: int = 0
 
 
 class QualityReport(BaseModel):
@@ -2451,6 +2772,9 @@ class QualityReport(BaseModel):
     # Particles
     active_particles: int
     inconsistency_particles: int
+    # Every particle by status, ACTIVE and INCONSISTENCY included; a status
+    # with no particle is absent.
+    particles_by_status: dict[str, int] = Field(default_factory=dict)
     # ACTIVE beliefs with no stored embedding (REVIEW records excluded): semantic
     # query scores only embedded rows, so these are never retrieved.
     active_without_embedding: int = 0
@@ -2480,6 +2804,9 @@ class QualityReport(BaseModel):
     # Queue precision over the default window; ``None`` when the
     # store has no curation collection and no gesture to measure.
     curation_precision: CurationPrecision | None = None
+    # The open cards of the newest stored collection by kind and reach;
+    # ``None`` when the store has no stored collection.
+    curation_queue: CurationQueueCounts | None = None
 
 
 class LintFinding(BaseModel):
@@ -2532,6 +2859,101 @@ class LintFinding(BaseModel):
     # reading when one confirmed it, else the contradiction probe. ``None``
     # on a finding no ladder decided.
     decided_by: str | None = None
+    # Why a ``CONTRADICTION_UNCONFIRMED`` finding was not confirmed (
+    # §2): ``"rejected"`` when a second reading said the pair does not
+    # contradict, ``"unread"`` when no second reading ran. ``None`` on every
+    # other finding type.
+    second_reading: Literal["rejected", "unread"] | None = None
+    # On a ``RETRACTED_RESTATEMENT`` finding: the explicitly
+    # retracted belief the flagged ACTIVE belief restates, and the cosine of
+    # their embeddings to three places. ``None`` on every other finding type.
+    retracted_id: str | None = None
+    similarity: float | None = None
+
+
+class WithheldRestatement(BaseModel):
+    """A pair the retracted-restatement finder withheld.
+
+    Listed by ``particles lint --verbose`` so a true restatement a withhold
+    lost can be seen and labelled. ``withhold`` is ``"identifier_cross"`` (each
+    claim names an identifier the other lacks) or ``"names_a_record"`` (the
+    ACTIVE belief names a particle id, so it is about a record).
+    """
+
+    particle_id: str
+    particle_content: str
+    retracted_id: str
+    retracted_content: str
+    similarity: float
+    withhold: Literal["identifier_cross", "names_a_record"]
+
+
+class RetractedRestatementCheck(BaseModel):
+    """What the retracted-restatement finder of one lint run did (§3, §5).
+
+    Set on :class:`LintReport` on every run. A client prints it as the run's
+    ``retracted restatements:`` line when there was anything to compare.
+    """
+
+    #: The cosine gate (``lint.retracted_restatement_threshold``).
+    threshold: float
+    #: Explicitly retracted beliefs compared against.
+    anchors: int = 0
+    #: Explicitly retracted beliefs past ``lint.max_retraction_anchors``, and
+    #: when the oldest one still compared was retracted (``None`` when none
+    #: were left out).
+    anchors_left_out: int = 0
+    oldest_anchor_retracted_at: datetime | None = None
+    #: Explicitly retracted beliefs that could not be compared: a vector
+    #: under another embedding model, or none at all.
+    anchors_other_model: int = 0
+    anchors_without_vector: int = 0
+    #: ACTIVE beliefs skipped because their vector is under another model.
+    active_other_model: int = 0
+    #: ACTIVE beliefs flagged: ``RETRACTED_RESTATEMENT`` findings.
+    flagged: int = 0
+    #: Pairs at or above the gate each withhold dropped, by withhold.
+    withheld_counts: dict[str, int] = Field(default_factory=dict)
+    #: Every withheld pair, closest first.
+    withheld: list[WithheldRestatement] = Field(default_factory=list)
+
+
+class ContradictionCheck(BaseModel):
+    """What the semantic contradiction check of one lint run did.
+
+    Set on :class:`LintReport` only when the semantic pass ran. A client prints
+    it as the run's ``contradiction check:`` line.
+    """
+
+    #: Candidate pairs sent to the first-pass probe.
+    probed: int = 0
+    #: Pairs the first pass (or a deterministic rung) flagged.
+    flagged: int = 0
+    #: Of ``flagged``, pairs a deterministic rung flagged without a probe.
+    rung_flagged: int = 0
+    #: Whether flags were read a second time (``--no-verify`` sets it false).
+    verify: bool = True
+    #: ``provider/model`` the second readings ran on; ``None`` without them.
+    verify_model: str | None = None
+    #: Flags a second reading confirmed: ``CONTRADICTION`` findings.
+    confirmed: int = 0
+    #: Flags a second reading in this run rejected.
+    rejected: int = 0
+    #: Pairs an earlier second reading rejected, shown from the probe ledger
+    #: without a call; not probed in this run, so not in ``probed``.
+    rejected_earlier: int = 0
+    #: Flags no second reading ran on.
+    unread: int = 0
+    #: Why flags went unread when they did: ``"llm_unavailable"`` (a failed
+    #: call or the breaker), ``"egress"`` (the verification endpoint refused),
+    #: ``"cap"`` (past a second-reading cap); the commonest when they differ.
+    unread_reason: str | None = None
+    #: Unread flags by each of those reasons.
+    unread_reasons: dict[str, int] = Field(default_factory=dict)
+    #: Second readings planned before they were sent, and their list-price
+    #: estimate in US$ (``None`` when the model is unpriced).
+    planned_readings: int = 0
+    readings_estimate_usd: float | None = None
 
 
 class LintReport(BaseModel):
@@ -2549,6 +2971,12 @@ class LintReport(BaseModel):
     # Why: "llm_unavailable" (the breaker is open) or "egress" (the
     # network.egress posture refuses the semantic_lint endpoint).
     semantic_skipped_reason: str | None = None
+    # What the semantic contradiction check did; ``None`` when
+    # the semantic pass did not run.
+    contradiction_check: ContradictionCheck | None = None
+    # What the retracted-restatement finder did; ``None`` on a
+    # report from an engine that predates it.
+    retracted_restatement_check: RetractedRestatementCheck | None = None
 
 
 # Categories whose findings the orchestrator can auto-resolve via status transition
@@ -2566,13 +2994,15 @@ FIX_CAPABLE_CATEGORIES: tuple[str, ...] = (
 
 
 class CoEvidentialCandidate(BaseModel):
-    """One candidate co-evidential pair within a Subject.
+    """One candidate co-evidential pair.
 
-    Surfaced when two ACTIVE particles in the same Subject have cosine
-    similarity at or above ``links_suggest.candidate_threshold`` and are not
-    already linked CO_EVIDENTIAL (transitively). The ``verdict`` is populated
-    only in ``LLM_JUDGE`` / ``APPLY`` mode; it is ``None`` in ``REPORT`` mode.
-    ``applied`` is set ``True`` when ``APPLY`` mode created the link.
+    Surfaced when two ACTIVE particles have cosine similarity at or above
+    ``links_suggest.candidate_threshold`` and are not already linked
+    CO_EVIDENTIAL (transitively), whatever Subjects they are linked to.
+    ``cross_subject`` is ``True`` when the two sides share no
+    Subject. The ``verdict`` is populated only in ``LLM_JUDGE`` / ``APPLY``
+    mode; it is ``None`` in ``REPORT`` mode. ``applied`` is set ``True`` when
+    ``APPLY`` mode created the link.
     """
 
     particle_a: str
@@ -2580,12 +3010,18 @@ class CoEvidentialCandidate(BaseModel):
     similarity: float = Field(ge=0.0, le=1.0)
     verdict: JudgeVerdictKind | None = None
     applied: bool = False
+    cross_subject: bool = False
 
 
 class CandidateCluster(BaseModel):
-    """All candidate pairs proposed within a single Subject."""
+    """The candidate pairs reported under one Subject.
 
-    subject_id: str
+    A pair is reported once, under the first Subject its two sides share.
+    ``subject_id`` is ``None`` for the cluster of pairs whose sides share no
+    Subject.
+    """
+
+    subject_id: str | None
     subject_name: str | None = None
     candidates: list[CoEvidentialCandidate] = Field(default_factory=list)
 

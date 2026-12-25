@@ -35,6 +35,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from particles.core.jsonld_context import is_published_curie
+from particles.core.open_enum import decode_known
 from particles.core.schema import ClaimTerm, ExternalRef, StructuredClaim, TermKind
 from particles.llm.breaker import PROBE_MAX_TOKENS
 
@@ -91,7 +92,7 @@ def _parse_term(raw: Any, *, position: str) -> ClaimTerm | None:
         return None
     kind_raw = str(raw.get("kind", "")).strip().upper()
     try:
-        kind = TermKind(kind_raw)
+        kind = decode_known(TermKind, kind_raw)
     except ValueError:
         kind = TermKind.URI if _looks_like_uri(value) else TermKind.TOKEN
     # A literal is only legal in object position; anything else demotes to a

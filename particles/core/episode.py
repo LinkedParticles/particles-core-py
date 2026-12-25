@@ -20,6 +20,14 @@ Three pure halves:
   combination (:func:`fold_entry`), and the shadow report a curation build
   or a consolidation run records (:func:`episode_shadow`). Nothing here
   withholds a card: stage 1 only counts.
+* **The subjectless count** (stage 1): among the members of the
+  subjectless cards, the claims each rung stamp reads ``SESSION_BOUND``,
+  those carrying a suggested subject apart from the rest
+  (:func:`subjectless_shadow`).
+* **The subjectless rule**: which subjectless claims an
+  admitted stamp's ``SESSION_BOUND`` leaves out of the cards that ask for
+  their subject (:func:`left_out_of_subject_cards`). A claim with a
+  suggested subject is never left out.
 
 Pure: no I/O, no logging.
 """
@@ -46,6 +54,8 @@ __all__ = [
     "OPERATOR_RULE",
     "REGEN_WRITER",
     "SHAPES_DIGEST",
+    "SUBJECTLESS_KINDS",
+    "SubjectlessShadow",
     "EpisodeClaim",
     "EpisodeInput",
     "EpisodeReading",
@@ -57,11 +67,14 @@ __all__ = [
     "episode_shadow",
     "fold_entry",
     "fold_stamp",
+    "left_out_of_subject_cards",
     "parse_reading",
     "reading_of",
     "reading_verdict",
     "shapes",
+    "session_bound_stamps",
     "stamp_for",
+    "subjectless_shadow",
 ]
 
 #: The stored verdict, ``session_bound`` or ``standing``.
@@ -88,6 +101,11 @@ OPERATOR_RULE = "operator"
 WITHHELD_KINDS: frozenset[str] = frozenset(
     {"duplicate_group", "duplicate_pair", "inconsistency", "contradiction"}
 )
+
+
+#: The card kinds that ask which subject a subjectless claim is about; the
+#: subjectless count reads their members (stage 1).
+SUBJECTLESS_KINDS: frozenset[str] = frozenset({"no_subject", "subjectless_source"})
 
 
 def stamp_for(rule: str, model: str | None) -> RungStamp:
@@ -342,6 +360,8 @@ class EpisodeShadow:
     """Cards the admitted entries would withhold."""
     admitted_session_cards: int
     """Session cards the admitted entries would raise."""
+    subjectless: SubjectlessShadow | None = None
+    """What each rung reads among the subjectless cards' members (stage 1)."""
 
     @property
     def admitted_net(self) -> int:
@@ -358,6 +378,7 @@ class EpisodeShadow:
             "admitted_session_cards": self.admitted_session_cards,
             "admitted_net": self.admitted_net,
             "entries": {k: dict(v) for k, v in self.entries.items()},
+            **({"subjectless": self.subjectless.as_dict()} if self.subjectless else {}),
         }
 
 
@@ -412,3 +433,136 @@ def episode_shadow(
         admitted_withheld=admitted_withheld,
         admitted_session_cards=len(admitted_sessions),
     )
+
+
+# ---------------------------------------------------------------------------
+# The subjectless count (stage 1)
+# ---------------------------------------------------------------------------
+
+
+def session_bound_stamps(settled: Settled[EpisodeVerdict]) -> tuple[RungStamp, ...]:
+    """Every rung that read the claim ``SESSION_BOUND``, each on its own.
+
+    The shadow rungs that said so, then the deciding rung when the ladder
+    settled ``SESSION_BOUND``. A credited or asserted claim settles
+    ``STANDING`` on the first rung and no later rung reads it, so it names
+    none.
+    """
+    stamps = [s for s, verdict in settled.shadow if verdict is EpisodeVerdict.SESSION_BOUND]
+    if settled.verdict is EpisodeVerdict.SESSION_BOUND and settled.decided_by is not None:
+        stamps.append(settled.decided_by)
+    return tuple(stamps)
+
+
+@dataclass(frozen=True)
+class SubjectlessShadow:
+    """What the episode ladder reads among the subjectless cards' members, in shadow."""
+
+    members: int
+    """Claims that are a member of a ``no_subject`` or ``subjectless_source`` card."""
+    asked: int
+    """…of those, claims the question is asked of (every source a session type)."""
+    no_reading: int
+    """…of the asked, claims with no stored reading: only the pure rungs read them."""
+    suggested: int
+    """Members that carry a suggested subject."""
+    rungs: Mapping[str, Mapping[str, int]]
+    """Per rung stamp: the members it reads ``SESSION_BOUND``, and how many of
+    those carry a suggestion and how many do not."""
+    session_bound: int
+    """Members some rung reads ``SESSION_BOUND``: the union over every stamp."""
+    session_bound_suggested: int
+    """…of those, members that carry a suggestion."""
+    left_out: int = 0
+    """Claims an admitted stamp left out of the cards before they were counted:
+    not among ``members``."""
+
+    def as_dict(self) -> dict[str, object]:
+        """A JSON-ready form for a build's diagnostics or a run record."""
+        return {
+            "left_out": self.left_out,
+            "members": self.members,
+            "asked": self.asked,
+            "no_reading": self.no_reading,
+            "suggested": self.suggested,
+            "session_bound": self.session_bound,
+            "session_bound_suggested": self.session_bound_suggested,
+            "rungs": {k: dict(v) for k, v in self.rungs.items()},
+        }
+
+
+def subjectless_shadow(
+    members: Iterable[str],
+    suggested: Iterable[str],
+    claims: Mapping[str, EpisodeClaim],
+    unread: Iterable[str] = (),
+) -> SubjectlessShadow:
+    """Count what each rung reads among the subjectless cards' members (stage 1).
+
+    ``claims`` holds the asked claims (every source a session type); a member
+    outside it is counted and never read. ``suggested`` names the members that
+    carry a suggested subject, and ``unread`` the asked claims with no stored
+    reading. Each rung is counted on its own, so a claim two rungs read
+    ``SESSION_BOUND`` is in both rows and once in the union.
+    """
+    ids = set(members)
+    with_suggestion = ids & set(suggested)
+    asked = ids & claims.keys()
+    tallies: dict[str, list[int]] = {}
+    bound: set[str] = set()
+    for pid in sorted(asked):
+        stamps = session_bound_stamps(claims[pid].settled)
+        if not stamps:
+            continue
+        bound.add(pid)
+        for stamp in stamps:
+            cell = tallies.setdefault(str(stamp), [0, 0])
+            cell[0] += 1
+            cell[1] += int(pid in with_suggestion)
+    return SubjectlessShadow(
+        members=len(ids),
+        asked=len(asked),
+        no_reading=len(asked & set(unread)),
+        suggested=len(with_suggestion),
+        rungs={
+            stamp: {"session_bound": n, "suggested": m, "unsuggested": n - m}
+            for stamp, (n, m) in sorted(tallies.items())
+        },
+        session_bound=len(bound),
+        session_bound_suggested=len(bound & with_suggestion),
+    )
+
+
+# ---------------------------------------------------------------------------
+# The subjectless rule
+# ---------------------------------------------------------------------------
+
+
+def left_out_of_subject_cards(
+    candidates: Iterable[str],
+    suggested: Iterable[str],
+    claims: Mapping[str, EpisodeClaim],
+    admitted: Iterable[str],
+) -> frozenset[str]:
+    """The subjectless claims no subject card asks about, under the admitted stamps.
+
+    A candidate is left out when some admitted stamp reads it
+    ``SESSION_BOUND`` (:func:`session_bound_stamps`) and it carries no
+    suggested subject. ``claims`` holds the asked claims (every source a
+    session type), so a claim with a source of another type is never left
+    out, and a claim with a use credit or an operator assertion settles
+    ``STANDING`` on the first rung and names no stamp. With no admitted stamp
+    nothing is left out.
+    """
+    stamps = frozenset(admitted)
+    if not stamps:
+        return frozenset()
+    kept = set(suggested)
+    out: set[str] = set()
+    for pid in candidates:
+        claim = claims.get(pid)
+        if claim is None or pid in kept:
+            continue
+        if any(str(s) in stamps for s in session_bound_stamps(claim.settled)):
+            out.add(pid)
+    return frozenset(out)

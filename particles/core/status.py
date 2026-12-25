@@ -14,6 +14,8 @@ from __future__ import annotations
 
 from enum import StrEnum
 
+from particles.core.open_enum import OpenStrEnum
+
 
 class Status(StrEnum):
     ACTIVE = "ACTIVE"
@@ -23,7 +25,14 @@ class Status(StrEnum):
     INCONSISTENCY = "INCONSISTENCY"
 
 
-class StatusReason(StrEnum):
+class StatusReason(OpenStrEnum):
+    """Why a particle holds its status: an open enum.
+
+    An unknown reason reads as a pseudo-member that matches no named reason;
+    the machine's two reason checks refuse it, and each other reader is
+    registered with its side in ``core.open_enum.READER_SITES``.
+    """
+
     RETRACTED_DEPENDENCY = "RETRACTED_DEPENDENCY"
     CORPUS_ENTRY_MISSING = "CORPUS_ENTRY_MISSING"
     # Reserved, and deliberately unwritten. §6.6 assigns this reason to a *Lint*

@@ -48,6 +48,7 @@ from typing import Any
 
 from particles.core import schema as _core_schema
 from particles.core.jsonld_context import CONTEXT_URL as _CONTEXT_URL
+from particles.core.open_enum import decode_closed
 from particles.core.schema import (
     AssertionModality,
     CanonicalForm,
@@ -65,6 +66,8 @@ from particles.core.schema import (
     TermKind,
     UncertaintyNature,
     ValidKind,
+    readable_structured_claim,
+    unrecognised_members,
 )
 from particles.core.schema_version import (
     SchemaCompatibility,
@@ -234,6 +237,9 @@ class ParsedUnit:
     #: Top-level keys the unit carried that this SDK does not know; they were
     #: dropped, and the import report counts them per key (D6).
     dropped_keys: list[str] = field(default_factory=list)
+    #: Open-enum fields whose value this SDK does not know, as ``field=VALUE``:
+    #: kept verbatim and counted per entry in the import report.
+    unrecognised: list[str] = field(default_factory=list)
 
 
 def _ext_ref_to_json(ref: ExternalRef) -> dict[str, Any]:
@@ -302,7 +308,7 @@ def _provenance_to_json(ref: ProvenanceRef) -> dict[str, Any]:
 
 def _provenance_from_json(obj: dict[str, Any]) -> ProvenanceRef:
     return ProvenanceRef(
-        type=ProvenanceRefType(obj["refType"]),
+        type=decode_closed(ProvenanceRefType, obj["refType"], "refType"),
         corpus_entry_id=obj["corpusEntryId"],
         snapshot_id=obj.get("snapshotId"),
         location=obj.get("location"),
@@ -572,31 +578,37 @@ def from_unit(unit: dict[str, Any]) -> ParsedUnit:
     valid_from_raw = unit.get("validFrom")
     valid_kind_raw = unit.get("validKind")
     status_reason_raw = unit.get("statusReason")
+    canonical_form = decode_closed(
+        CanonicalForm, unit.get("canonicalForm", CanonicalForm.PROSE.value), "canonicalForm"
+    )
+    raw_claim = (
+        _structured_claim_from_json(unit["structuredClaim"]) if "structuredClaim" in unit else None
+    )
 
     particle = Particle(
         content=unit["content"],
         confidence=confidence,
-        uncertainty_nature=UncertaintyNature(unit["uncertaintyNature"]),
+        uncertainty_nature=decode_closed(
+            UncertaintyNature, unit["uncertaintyNature"], "uncertaintyNature"
+        ),
         provenance=[_provenance_from_json(r) for r in unit.get("provenance", [])],
         asserted_by=unit["assertedBy"],
         asserted_at=datetime.fromisoformat(unit["assertedAt"]),
-        status=Status(unit["status"]),
+        status=decode_closed(Status, unit["status"], "status"),
         status_reason=StatusReason(status_reason_raw) if status_reason_raw is not None else None,
         schema_version=lower_schema_version(unit_version, current),
         particle_type=ParticleType(unit.get("particleType", ParticleType.CLAIM.value)),
         assertion_modality=AssertionModality(
             unit.get("assertionModality", AssertionModality.FALSIFIABLE.value)
         ),
-        canonical_form=CanonicalForm(unit.get("canonicalForm", CanonicalForm.PROSE.value)),
-        structured_claim=(
-            _structured_claim_from_json(unit["structuredClaim"])
-            if "structuredClaim" in unit
-            else None
-        ),
+        canonical_form=canonical_form,
+        structured_claim=readable_structured_claim(raw_claim, canonical_form),
         uncertainty_kind=unit.get("uncertaintyKind"),
         valid_until=datetime.fromisoformat(valid_until_raw) if valid_until_raw else None,
         valid_from=datetime.fromisoformat(valid_from_raw) if valid_from_raw else None,
-        valid_kind=ValidKind(valid_kind_raw) if valid_kind_raw else None,
+        valid_kind=decode_closed(ValidKind, valid_kind_raw, "validKind")
+        if valid_kind_raw
+        else None,
         supersedes=unit.get("supersedes"),
         basis=unit.get("basis"),
         extractor_ref=(
@@ -619,6 +631,7 @@ def from_unit(unit: dict[str, Any]) -> ParsedUnit:
         subjects=[_subject_ref_from_json(s) for s in unit.get("subjects", [])],
         source_particle_id=unit.get("sourceParticleId"),
         dropped_keys=sorted([*dropped_keys, *(nested_dropped or ())]),
+        unrecognised=unrecognised_members(particle, raw_claim),
     )
 
 

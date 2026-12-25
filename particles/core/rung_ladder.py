@@ -12,8 +12,8 @@ answer it. This module is the pure half of that protocol:
 
 * a per-kind verdict vocabulary that always contains ``ABSTAIN``
   (:class:`ContradictionVerdict`, :class:`UpdateVerdict`,
-  :class:`DuplicateVerdict`, :class:`CandidateVerdict`, and the per-claim
-  :class:`EpisodeVerdict`);
+  :class:`DuplicateVerdict`, :class:`CandidateVerdict`, the per-claim
+  :class:`EpisodeVerdict`, and :class:`ToldVerdict`);
 * :class:`Rung`: ``applies``, ``decide``, an ordinal :class:`CostClass`, and a
   name-plus-version :class:`RungStamp`;
 * **confirmation rungs**, which run only on a named provisional verdict of a
@@ -21,7 +21,12 @@ answer it. This module is the pure half of that protocol:
 * **shadow rungs**, whose verdict is recorded and never returned;
 * :class:`Ladder` and its stepper :class:`LadderRun`: rungs in ascending cost
   class, the first verdict that is not ``ABSTAIN`` wins, stamped with its
-  rung; ``ABSTAIN`` with no rung named when every rung abstains.
+  rung; ``ABSTAIN`` with no rung named when every rung abstains;
+* :class:`Bar` and :func:`read_bar`: the admission bar a rung's labelled
+  verdicts are read against, a truncated sequential probability ratio test
+  whose reading is admit, keep watching or reject, and which may be read after
+  every label. :data:`WRITE_BAR` and :data:`WITHHOLD_BAR` are the
+  two compiled-in bars.
 
 A rung that needs I/O (a store lookup, a fetch, a completion) is declared
 here with ``decide=None`` and bound in the shell to an injected callable: the
@@ -40,13 +45,20 @@ Pure: no I/O, no logging.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import IntEnum, StrEnum
 from typing import Generic, TypeVar
 
 __all__ = [
+    "BARS",
+    "WITHHOLD_BAR",
+    "WRITE_BAR",
     "Availability",
+    "Bar",
+    "BarOutcome",
+    "BarReading",
     "ContradictionVerdict",
     "CostClass",
     "DuplicateVerdict",
@@ -58,8 +70,13 @@ __all__ = [
     "Rung",
     "RungStamp",
     "Settled",
+    "StatedVerdict",
+    "SubjectVerdict",
+    "ToldVerdict",
     "UpdateVerdict",
     "annotation_is_current",
+    "bar_named",
+    "read_bar",
     "settle",
     "stamp_guarded",
 ]
@@ -81,6 +98,24 @@ class QuestionKind(StrEnum):
 
     The one per-claim question: its verdict chooses how the pair
     questions are put to the owner and is a premise of no other question."""
+    SUBJECT_IDENTITY = "subject_identity"
+    """Are a stranded subject and a main-body subject one entity?"""
+    SUBJECT_MENTION = "subject_mention"
+    """Does a belief on a stranded subject name a main-body subject it does not link?
+
+    Neither stitch verdict is a premise of the other."""
+    TOLD = "told"
+    """Does a session's candidate claim add nothing to a passage it was told?
+
+    Asked of (candidate, told sentence), directional. A ``TOLD``
+    verdict marks the candidate and keys it by its teller; it never withholds
+    it, and it is a premise of no other question."""
+    STATED = "stated"
+    """Does a source's text still state a claim?
+
+    Asked of (claim, text), directional. A ``STATED`` verdict
+    keeps a claim the generation cascade would retire; it is a premise of no
+    other question."""
 
 
 class ContradictionVerdict(StrEnum):
@@ -131,6 +166,35 @@ class EpisodeVerdict(StrEnum):
     ABSTAIN = "abstain"
 
 
+class SubjectVerdict(StrEnum):
+    """The two stitch ladders' vocabulary."""
+
+    YES = "yes"
+    NO = "no"
+    ABSTAIN = "abstain"
+
+
+class ToldVerdict(StrEnum):
+    """The told ladder's vocabulary."""
+
+    TOLD = "told"
+    """The candidate adds nothing to the told sentence."""
+    NOT_TOLD = "not_told"
+    """The candidate says something the sentence does not. No rung returns it yet."""
+    ABSTAIN = "abstain"
+
+
+class StatedVerdict(StrEnum):
+    """The stated ladder's vocabulary."""
+
+    STATED = "stated"
+    """The text states the claim."""
+    NOT_STATED = "not_stated"
+    """The text does not state the claim. No rung returns it yet: a missing
+    anchor does not show the text dropped the claim."""
+    ABSTAIN = "abstain"
+
+
 class CostClass(IntEnum):
     """What a rung touches, as an ordinal: the order is stable across machines.
 
@@ -146,6 +210,130 @@ class CostClass(IntEnum):
     """A fetch the egress policy may refuse."""
     MODEL = 3
     """A completion, behind the circuit breaker."""
+
+
+class BarOutcome(StrEnum):
+    """What a bar's reading says about a rung's labelled verdicts."""
+
+    ADMIT = "admit"
+    """The rung may short-circuit its ladder; the owner records the admission."""
+    KEEP_WATCHING = "keep watching"
+    """Labels keep accruing; neither boundary is crossed."""
+    REJECT = "reject"
+    """This version of the rung is not admitted on this bar; only the owner reopens it."""
+
+
+@dataclass(frozen=True)
+class Bar:
+    """An admission bar: a truncated sequential probability ratio test.
+
+    The test is Wald's, for a Bernoulli precision: the floor against the
+    target. Each correct label adds ``ln(target / floor)`` to the
+    log-likelihood ratio and each wrong one ``ln((1 - target) / (1 - floor))``.
+    The rung is admitted when the ratio reaches ``ln((1 - beta) / alpha)`` and
+    rejected when it falls to ``ln(beta / (1 - alpha))``, or when ``cap``
+    labels leave it between the two. Its error rates hold however often it is
+    read, which a running proportion watched until it passes does not.
+
+    A changed setting is a new bar under a new name, never an edit: a standing
+    is always read against the version it was declared with.
+    """
+
+    name: str
+    """``write@1``, ``withhold@1``: the name a record cites."""
+    floor: float
+    """A rung this precise or worse must not be admitted."""
+    target: float
+    """A rung this precise should be admitted."""
+    alpha: float
+    """The chance of admitting a rung at the floor."""
+    beta: float
+    """The chance of rejecting a rung at the target."""
+    cap: int
+    """Labels after which a rung still undecided is rejected."""
+
+    def __post_init__(self) -> None:
+        if not 0.0 < self.floor < self.target < 1.0:
+            raise ValueError(f"bar {self.name}: needs 0 < floor < target < 1")
+        if not (0.0 < self.alpha < 0.5 and 0.0 < self.beta < 0.5):
+            raise ValueError(f"bar {self.name}: alpha and beta lie in (0, 0.5)")
+        if self.cap < 1:
+            raise ValueError(f"bar {self.name}: the cap is at least one label")
+
+    @property
+    def upper(self) -> float:
+        """The log-likelihood ratio at which the rung is admitted."""
+        return math.log((1 - self.beta) / self.alpha)
+
+    @property
+    def lower(self) -> float:
+        """The log-likelihood ratio at which the rung is rejected."""
+        return math.log(self.beta / (1 - self.alpha))
+
+    @property
+    def step_correct(self) -> float:
+        """What one correct label adds."""
+        return math.log(self.target / self.floor)
+
+    @property
+    def step_wrong(self) -> float:
+        """What one wrong label adds (negative)."""
+        return math.log((1 - self.target) / (1 - self.floor))
+
+    def llr(self, correct: int, labelled: int) -> float:
+        """The log-likelihood ratio of ``correct`` right labels out of ``labelled``."""
+        return correct * self.step_correct + (labelled - correct) * self.step_wrong
+
+
+@dataclass(frozen=True)
+class BarReading:
+    """One reading of a bar on one tally."""
+
+    bar: Bar
+    outcome: BarOutcome
+    correct: int
+    labelled: int
+    llr: float
+    to_admit: int | None
+    """Further correct labels in a row that would admit; ``0`` once admitted,
+    ``None`` once rejected or when the cap comes first."""
+
+
+def read_bar(bar: Bar, correct: int, labelled: int) -> BarReading:
+    """Read ``bar`` on ``correct`` right labels out of ``labelled``.
+
+    Pure, and safe to call after every label. At the cap, a rung neither
+    boundary has decided is rejected. Raises ``ValueError`` on an impossible
+    tally.
+    """
+    if labelled < 0 or not 0 <= correct <= labelled:
+        raise ValueError(f"not a tally: {correct} correct of {labelled}")
+    value = bar.llr(correct, labelled)
+    if value >= bar.upper:
+        return BarReading(bar, BarOutcome.ADMIT, correct, labelled, value, 0)
+    if value <= bar.lower or labelled >= bar.cap:
+        return BarReading(bar, BarOutcome.REJECT, correct, labelled, value, None)
+    # The 1e-12 absorbs rounding when the gap is an exact multiple of a step.
+    needed = max(1, math.ceil((bar.upper - value) / bar.step_correct - 1e-12))
+    to_admit = needed if labelled + needed <= bar.cap else None
+    return BarReading(bar, BarOutcome.KEEP_WATCHING, correct, labelled, value, to_admit)
+
+
+#: For a verdict that retires, merges, links or otherwise writes without a
+#: gesture. Admits a perfect rung after 87 straight correct labels.
+WRITE_BAR = Bar("write@1", floor=0.95, target=0.99, alpha=0.025, beta=0.10, cap=400)
+
+#: For a verdict that only withholds a card and writes nothing.
+#: Admits a perfect rung after 43 straight correct labels.
+WITHHOLD_BAR = Bar("withhold@1", floor=0.90, target=0.98, alpha=0.025, beta=0.10, cap=200)
+
+#: Every compiled-in bar, by name.
+BARS: dict[str, Bar] = {bar.name: bar for bar in (WRITE_BAR, WITHHOLD_BAR)}
+
+
+def bar_named(name: str) -> Bar:
+    """The compiled-in bar called ``name``. Raises ``KeyError`` for an unknown one."""
+    return BARS[name]
 
 
 @dataclass(frozen=True, order=True)
@@ -204,6 +392,10 @@ class Rung(Generic[I, V]):
     so the probe ledger may key it on their content hashes. ``False`` for a
     rung that reads a per-record field (the stored modality), whose verdict two
     records with one text need not share."""
+    bar: Bar | None = None
+    """The admission bar its owner-labelled verdicts are read against.
+    Required of a shadow rung; on an admitted rung, the bar its admission
+    was or would be read on; ``None`` for a rung admitted by argument."""
 
     def __post_init__(self) -> None:
         if self.shadow and self.cost is CostClass.MODEL:
@@ -212,6 +404,8 @@ class Rung(Generic[I, V]):
             raise ValueError(f"rung {self.name}: a confirmation rung cannot be shadow")
         if self.cost is CostClass.NETWORK and self.endpoint is None:
             raise ValueError(f"rung {self.name}: a network rung names its endpoint")
+        if self.shadow and self.bar is None:
+            raise ValueError(f"rung {self.name}: a shadow rung names the bar it is watched on")
 
     @property
     def stamp(self) -> RungStamp:
@@ -474,4 +668,5 @@ def stamp_guarded(
         shadow=rung.shadow,
         endpoint=rung.endpoint,
         content_keyed=rung.content_keyed,
+        bar=rung.bar,
     )
